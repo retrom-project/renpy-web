@@ -587,6 +587,22 @@ def _install_loader_hooks():
         pass
     _wrap_audio_module()
 
+    # Ren'Py 6.x legacy context attribute compat (Ren'Py 6.10 scripts read renpy.context().main_menu,
+    # which Ren'Py 6.11+/7.x renamed to renpy.context()._main_menu on RevertableObject).
+    try:
+        import renpy.revertable as rpy_rev
+        if not hasattr(rpy_rev.RevertableObject, "__getattr__"):
+            def _retrom_rev_getattr(self, name):
+                if name == "main_menu":
+                    d = object.__getattribute__(self, "__dict__")
+                    if "_main_menu" in d:
+                        return d["_main_menu"]
+                    return False
+                raise AttributeError("'%s' object has no attribute '%s'" % (type(self).__name__, name))
+            rpy_rev.RevertableObject.__getattr__ = _retrom_rev_getattr
+    except Exception:
+        pass
+
     # Notify JS when Ren'Py writes an explicit save slot (distinguishing manual/quick vs auto/persistent)
     try:
         import renpy.loadsave as rpy_loadsave
