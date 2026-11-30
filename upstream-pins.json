@@ -1,0 +1,22 @@
+{
+  "renpy-8.6.2-web.zip": {
+    "url": "https://github.com/renpy/renpy/releases/download/8.6.2.26112614/renpy-8.6.2-web.zip",
+    "sizeBytes": 13335355,
+    "sha256": "b626dcc2aea42a0056c515bab73ea02a8aa020682310a3508baa23fe6e5da322"
+  },
+  "renpy-8.6.2-sdk.tar.bz2": {
+    "url": "https://github.com/renpy/renpy/releases/download/8.6.2.26112614/renpy-8.6.2-sdk.tar.bz2",
+    "sizeBytes": 155195198,
+    "sha256": "7a687929dc1db3672c92f2f2d950629ea0651dd72677d2e2fd1b59bfdbec7406"
+  },
+  "renpy-7.8.7-web.zip": {
+    "url": "https://github.com/renpy/renpy/releases/download/7.8.7.25031702/renpy-7.8.7-web.zip",
+    "sizeBytes": 4930225,
+    "sha256": "7bebc4c0ad669fd884d9a1ac287da15b42e2ff19ba4158616f9d9f5735ba0cbf"
+  },
+  "renpy-7.8.7-sdk.tar.bz2": {
+    "url": "https://github.com/renpy/renpy/releases/download/7.8.7.25031702/renpy-7.8.7-sdk.tar.bz2",
+    "sizeBytes": 155464813,
+    "sha256": "65466068af7c181a143f13d84b0ddf7a6aa58dd8d26e7ccd97cdcadecabcae5a"
+  }
+}
