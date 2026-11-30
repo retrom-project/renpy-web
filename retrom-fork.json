@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/renpy-web",
+  "defaultBranch": "main",
+  "adapterAbi": "renpy-web-v1",
+  "candidateAssets": ["renpy-web.tar.gz", "renpy-web-LICENSE.txt"]
+}

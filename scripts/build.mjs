@@ -28,6 +28,7 @@ function resolveCacheDir() {
   }
   // Check workspace-level shared tools/ directory when running inside a PFB worktree or project/
   const candidates = [
+    resolve(root, '../../../../../tools/renpy-upstream-cache'),
     resolve(root, '../../../../tools/renpy-upstream-cache'),
     resolve(root, '../../../tools/renpy-upstream-cache'),
     resolve(root, '../../tools/renpy-upstream-cache'),
