@@ -164,7 +164,7 @@ def _init_manifest():
         sz = int(entry["size"])
         _manifest_files[p] = sz
         _manifest_lower[unicodedata.normalize("NFC", p.lower())] = p
-        if p.startswith("game/"):
+        if p.lower().startswith("game/"):
             sub = p[5:]
             _game_files_list.append(sub)
             pl = sub.lower()
@@ -458,7 +458,7 @@ def _install_loader_hooks():
         for afn, index in loader.archives:
             if name not in index:
                 continue
-            rel = _resolve_game_rel(afn[6:] if afn.startswith("/game/") else afn)
+            rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
             if rel is None:
                 rel = afn.lstrip("/")
             if rel not in _manifest_files:
@@ -506,7 +506,8 @@ def _install_loader_hooks():
     rpy_script.Script.load_appropriate_file = _retrom_load_appropriate
 
     # Bounded MEMFS ring cache for audio/video staged for Ren'Py's webaudio HTML5 decoder
-    _media_cache = []
+    _media_cache = []      # list of (key, out_path, size)
+    _media_by_key = {}     # (name_str, size) -> out_path
     _media_bytes = [0]
     _MEDIA_MAX_BYTES = 64 * 1024 * 1024
     _media_seq = [0]
@@ -517,10 +518,15 @@ def _install_loader_hooks():
             p = file_obj.decode("utf-8", "replace") if (IS_PY3 and isinstance(file_obj, bytes)) else file_obj
             if os.path.exists(p):
                 return file_obj
-            rel = _resolve_game_rel(p[6:] if p.startswith("/game/") else p)
+            rel = _resolve_game_rel(p[6:] if p[:6].lower() == "/game/" else p)
             if rel is not None:
-                data = _fetch_range(rel, 0, _manifest_files[rel])
-                name_hint = p
+                name_str = p
+                sz = _manifest_files[rel]
+                key = (name_str, sz)
+                cached = _media_by_key.get(key)
+                if cached and os.path.exists(cached):
+                    return cached
+                data = _fetch_range(rel, 0, sz)
             else:
                 return file_obj
         else:
@@ -533,21 +539,28 @@ def _install_loader_hooks():
             file_obj.seek(0)
             data = file_obj.read()
             file_obj.seek(pos)
+            key = (name_str, len(data))
+            cached = _media_by_key.get(key)
+            if cached and os.path.exists(cached):
+                return cached
 
         try:
             os.makedirs("/tmp/_retrom_media")
         except OSError:
             pass
         _media_seq[0] += 1
-        ext = os.path.splitext(str(name_hint))[1] or ".bin"
+        ext = os.path.splitext(name_str)[1] or ".bin"
         out = "/tmp/_retrom_media/m_%d%s" % (_media_seq[0], ext)
         with open(out, "wb") as mf:
             mf.write(data)
-        _media_cache.append((out, len(data)))
+        _media_cache.append((key, out, len(data)))
+        _media_by_key[key] = out
         _media_bytes[0] += len(data)
         while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 2:
-            old_path, old_sz = _media_cache.pop(0)
+            old_key, old_path, old_sz = _media_cache.pop(0)
             _media_bytes[0] -= old_sz
+            if _media_by_key.get(old_key) == old_path:
+                del _media_by_key[old_key]
             try:
                 os.unlink(old_path)
             except OSError:
@@ -603,13 +616,13 @@ def _install_loader_hooks():
     except Exception:
         pass
 
-    # Notify JS when Ren'Py writes an explicit save slot (distinguishing manual/quick vs auto/persistent)
+    # Notify JS when Ren'Py writes or deletes a save slot (preserving exact upstream signature across Ren'Py 7/8)
     try:
         import renpy.loadsave as rpy_loadsave
         orig_save = rpy_loadsave.save
 
-        def _retrom_save(filename, extra_info="", quiet=False):
-            rv = orig_save(filename, extra_info=extra_info, quiet=quiet)
+        def _retrom_save(filename, *args, **kwargs):
+            rv = orig_save(filename, *args, **kwargs)
             try:
                 _js_run("window.__retromOnRenpySave && window.__retromOnRenpySave(%s);" % json.dumps(str(filename)))
             except Exception:
@@ -617,6 +630,26 @@ def _install_loader_hooks():
             return rv
 
         rpy_loadsave.save = _retrom_save
+        if getattr(renpy, "save", None) is orig_save:
+            renpy.save = _retrom_save
+        if hasattr(renpy, "exports") and getattr(renpy.exports, "save", None) is orig_save:
+            renpy.exports.save = _retrom_save
+
+        orig_unlink = getattr(rpy_loadsave, "unlink_save", None)
+        if orig_unlink is not None:
+            def _retrom_unlink_save(filename, *args, **kwargs):
+                rv = orig_unlink(filename, *args, **kwargs)
+                try:
+                    _js_run("window.__retromOnRenpySave && window.__retromOnRenpySave(%s);" % json.dumps(str(filename)))
+                except Exception:
+                    pass
+                return rv
+
+            rpy_loadsave.unlink_save = _retrom_unlink_save
+            if getattr(renpy, "unlink_save", None) is orig_unlink:
+                renpy.unlink_save = _retrom_unlink_save
+            if hasattr(renpy, "exports") and getattr(renpy.exports, "unlink_save", None) is orig_unlink:
+                renpy.exports.unlink_save = _retrom_unlink_save
     except Exception:
         pass
 
