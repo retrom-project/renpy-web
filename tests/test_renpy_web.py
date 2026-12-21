@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Unit and build verification tests for renpy-web."""
+
+import ast
+import hashlib
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import zipfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+
+import retrom_main
+import engine_patches
+
+
+class TestSaveDirectoryCanonicalization(unittest.TestCase):
+    def test_sanitize_save_relpath_cases(self):
+        self.assertEqual(retrom_main._sanitize_save_relpath(None), "_default")
+        self.assertEqual(retrom_main._sanitize_save_relpath(""), "_default")
+        self.assertEqual(retrom_main._sanitize_save_relpath("///"), "_default")
+        self.assertEqual(retrom_main._sanitize_save_relpath(".."), "_default")
+        self.assertEqual(retrom_main._sanitize_save_relpath("game\\saves"), "game/saves")
+        self.assertEqual(retrom_main._sanitize_save_relpath("C:\\foo:bar\\../baz"), "C_/foo_bar/baz")
+        self.assertEqual(retrom_main._sanitize_save_relpath("NoctellaObservatory-GalGod"), "NoctellaObservatory-GalGod")
+        self.assertEqual(retrom_main._sanitize_save_relpath("The_White_Night_In_Late_Summer-1683079566"), "The_White_Night_In_Late_Summer-1683079566")
+        self.assertEqual(retrom_main._sanitize_save_relpath("RunawayDemonBride"), "RunawayDemonBride")
+
+    def test_canonical_savedir_prefix(self):
+        self.assertEqual(retrom_main._canonical_savedir(None), "/home/web_user/.renpy/_default")
+        self.assertEqual(retrom_main._canonical_savedir("game\\saves"), "/home/web_user/.renpy/game/saves")
+        self.assertEqual(retrom_main._canonical_savedir("RunawayDemonBride"), "/home/web_user/.renpy/RunawayDemonBride")
+
+
+class TestSwappedRpaDetection(unittest.TestCase):
+    def test_standard_rpa_left_unchanged(self):
+        hdr = b"RPA-3.0 00000000000003e8 12345678\n"  # idx_off = 1000
+        idx = {
+            "a.rpyc": [(34, 200, b"")],
+            "b.rpyc": [(234, 300, b"")],
+            "c.rpyc": [(534, 466, b"")],
+        }
+        out = retrom_main._maybe_fix_swapped_rpa_index(idx, hdr)
+        self.assertEqual(out, idx)
+
+    def test_swapped_rpa_detected_and_fixed(self):
+        hdr = b"RPA-3.0 00000000000003e8 12345678\n"  # idx_off = 1000
+        # Tuples stored as (dlen, offset, start)
+        swapped = {
+            "a.rpyc": [(200, 34, b"")],
+            "b.rpyc": [(300, 234, b"")],
+            "c.rpyc": [(466, 534, b"")],
+        }
+        out = retrom_main._maybe_fix_swapped_rpa_index(swapped, hdr)
+        self.assertEqual(
+            out,
+            {
+                "a.rpyc": [(34, 200, b"")],
+                "b.rpyc": [(234, 300, b"")],
+                "c.rpyc": [(534, 466, b"")],
+            },
+        )
+
+    def test_single_file_standard_rpa_preserved(self):
+        hdr = b"RPA-3.0 00000000000008e3 12345678\n"  # idx_off = 2275
+        idx = {"only.rpyc": [(51, 2224, b"")]}
+        out = retrom_main._maybe_fix_swapped_rpa_index(idx, hdr)
+        self.assertEqual(out, idx)
+
+
+class TestThreadingCompat(unittest.TestCase):
+    def test_compat_timer_installed_when_missing(self):
+        fake_threading = types.ModuleType("threading")
+
+        class FakeEvent(object):
+            def __init__(self):
+                self._flag = False
+
+            def set(self):
+                self._flag = True
+
+            def is_set(self):
+                return self._flag
+
+        class FakeThread(object):
+            def __init__(self, target=None):
+                self._target = target
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        fake_threading.Event = FakeEvent
+        fake_threading.Thread = FakeThread
+        fake_threading.current_thread = lambda: "main"
+
+        orig_threading = sys.modules["threading"]
+        sys.modules["threading"] = fake_threading
+        try:
+            retrom_main._install_web_compat()
+            self.assertTrue(hasattr(fake_threading, "Timer"))
+            self.assertTrue(hasattr(fake_threading, "Semaphore"))
+            self.assertTrue(hasattr(fake_threading, "BoundedSemaphore"))
+            self.assertEqual(fake_threading.active_count(), 1)
+            self.assertEqual(fake_threading.activeCount(), 1)
+
+            called = []
+            t = fake_threading.Timer(0, lambda x, y=0: called.append((x, y)), [10], {"y": 20})
+            t.start()
+            self.assertEqual(called, [(10, 20)])
+
+            called2 = []
+            t2 = fake_threading.Timer(0, lambda: called2.append(1))
+            t2.cancel()
+            t2.start()
+            self.assertEqual(called2, [])
+        finally:
+            sys.modules["threading"] = orig_threading
+
+
+class TestPython2SyntaxCompat(unittest.TestCase):
+    def test_retrom_main_avoids_py3_only_syntax(self):
+        src_path = os.path.join(REPO_ROOT, "src", "retrom_main.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=src_path)
+        for node in ast.walk(tree):
+            self.assertNotIsInstance(node, ast.JoinedStr, "f-strings break Python 2.7 (renpy7)")
+            self.assertNotIsInstance(node, ast.AnnAssign, "variable annotations break Python 2.7")
+            self.assertNotIsInstance(node, ast.Nonlocal, "nonlocal breaks Python 2.7")
+            if isinstance(node, ast.FunctionDef):
+                self.assertIsNone(node.returns, "return annotations break Python 2.7")
+                for arg in node.args.args:
+                    self.assertIsNone(arg.annotation, "arg annotations break Python 2.7")
+
+
+class TestDeterministicBuildAndPatches(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.mkdtemp(prefix="renpy-web-test-")
+        res = subprocess.run(
+            ["node", os.path.join(REPO_ROOT, "scripts", "build.mjs"), "--output", cls.tmpdir],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cls.build_stdout = res.stdout
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def test_engine8_and_engine7_patched_files_valid(self):
+        for rel_zip, is_r8 in [("renpy8/engine8.zip", True), ("renpy7/engine7.zip", False)]:
+            zpath = os.path.join(self.tmpdir, rel_zip)
+            self.assertTrue(os.path.isfile(zpath), "Missing %s" % rel_zip)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                # 1. _audio.js syntax check via node --check & semantic assertions
+                audio_js = zf.read("renpy/common/_audio.js").decode("utf-8-sig")
+                self.assertNotIn("Videos must not be stored in game.zip.", audio_js)
+                self.assertIn("URL.createObjectURL", audio_js)
+                self.assertIn("URL.revokeObjectURL", audio_js)
+                self.assertIn("_retromHandleVideoError", audio_js)
+                tmp_js = os.path.join(self.tmpdir, "check_%s.js" % ("8" if is_r8 else "7"))
+                with open(tmp_js, "w", encoding="utf-8") as f:
+                    f.write(audio_js)
+                chk = subprocess.run(["node", "--check", tmp_js], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, "node --check failed for %s: %s" % (rel_zip, chk.stderr))
+
+                # 2. webaudio.py syntax & renpyAudio guard
+                webaudio_py = zf.read("renpy/audio/webaudio.py").decode("utf-8-sig")
+                ast.parse(webaudio_py, filename="webaudio.py")
+                self.assertIn("typeof renpyAudio !== 'undefined'", webaudio_py)
+                self.assertNotIn('emscripten.run_script("renpyAudio.', webaudio_py)
+
+                # 3. 00keymap.rpy _keymap_list.remove never raises ValueError
+                keymap_rpy = zf.read("renpy/common/00keymap.rpy").decode("utf-8-sig")
+                self.assertNotIn("if config.developer:\n                    raise", keymap_rpy)
+
+                # 4. script.py syntax & legacy digest + fallback
+                script_py = zf.read("renpy/script.py").decode("utf-8-sig")
+                ast.parse(script_py, filename="script.py")
+                self.assertIn("_rpy_valid_digests", script_py)
+                self.assertIn("del renpy.parser.parse_errors[_prev_pe:]", script_py)
+
+                # 5. main.py included and matches src/retrom_main.py
+                with open(os.path.join(REPO_ROOT, "src", "retrom_main.py"), "rb") as f:
+                    expected_main = f.read()
+                self.assertEqual(zf.read("main.py"), expected_main)
+
+    def test_patched_audio_js_video_behavior(self):
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const audioJs = fs.readFileSync(process.argv[2], 'utf8');
+const revoked = [];
+let createdBlobs = 0;
+let playMode = 'ok';
+
+const makeGain = () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} });
+const makePanner = () => ({ pan: { value: 0, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} });
+
+const sandbox = {
+  console: { log() {}, warn() {}, debug() {} },
+  window: { location: 'http://localhost/' },
+  speechSynthesis: { getVoices: () => [], cancel() {}, speak() {} },
+  HTMLVideoElement: { prototype: {} },
+  AudioContext: class {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = { channelCount: 2 }; }
+    createGain() { return makeGain(); }
+    createStereoPanner() { return makePanner(); }
+    createMediaElementSource() { return { connect() {}, disconnect() {} }; }
+    decodeAudioData(buf, ok) { ok({ duration: 1 }); }
+    resume() { return Promise.resolve(); }
+  },
+  Blob: class { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type || ''; } },
+  URL: Object.assign(function(u) { return new global.URL(u); }, {
+    createObjectURL(blob) { createdBlobs += 1; return `blob:test/${createdBlobs}:${blob.type}`; },
+    revokeObjectURL(u) { revoked.push(u); },
+  }),
+  FS: { readFile(p) { if (p === '/missing.webm') throw new Error('ENOENT'); return new Uint8Array([1, 2, 3, 4]); } },
+  Module: { print() {} },
+  setTimeout,
+  clearTimeout,
+  performance: { now: () => 0 },
+  document: {
+    body: {
+      children: [],
+      appendChild(el) { el.parentElement = this; this.children.push(el); },
+      removeChild(el) { el.parentElement = null; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    createElement(tag) {
+      const listeners = {};
+      const attrs = {};
+      const el = {
+        tag,
+        style: {},
+        muted: false,
+        loop: false,
+        currentTime: 0,
+        parentElement: null,
+        get src() { return attrs.src || ''; },
+        set src(v) { attrs.src = String(v); },
+        getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+        removeAttribute(k) { delete attrs[k]; },
+        addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+        emit(ev, payload) { for (const fn of (listeners[ev] || [])) fn(payload || {}); },
+        pause() {},
+        load() {},
+        play() {
+          if (playMode === 'ok') return Promise.resolve();
+          if (playMode === 'unsupported') {
+            const err = new Error('unsupported'); err.name = 'NotSupportedError';
+            return Promise.reject(err);
+          }
+          if (playMode === 'autoplay_then_muted') {
+            if (!el.muted) { const err = new Error('blocked'); err.name = 'NotAllowedError'; return Promise.reject(err); }
+            return Promise.resolve();
+          }
+          return Promise.resolve();
+        },
+      };
+      return el;
+    },
+  },
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(audioJs, sandbox);
+// Minimal filter stub (normally in _audio_filter.js)
+sandbox.renpyAudio.getFilter = () => null;
+sandbox.renpyAudio.connectFilter = () => {};
+sandbox.renpyAudio.disconnectFilter = () => {};
+
+(async () => {
+  const ra = sandbox.renpyAudio;
+  // 1. Staged MEMFS video queues cleanly via Blob URL and stops cleanly with revocation
+  ra.set_video(0, 1, false, 'Click');
+  ra.queue(0, '/tmp/_retrom_media/m_1.webm', 'movies/op.webm', false, 0, false, 0, -1, 1.0, 0, null);
+  assert.strictEqual(ra.queue_depth(0), 1);
+  assert.strictEqual(createdBlobs, 1);
+  ra.stop(0);
+  assert.strictEqual(ra.queue_depth(0), 0);
+  assert.strictEqual(revoked.length, 1);
+  assert.ok(revoked[0].startsWith('blob:test/1:video/webm'));
+
+  // 2. Unsupported codec (e.g. .mkv NotSupportedError) degrades gracefully and empties channel
+  playMode = 'unsupported';
+  ra.queue(0, '/tmp/_retrom_media/m_2.mkv', 'movies/OP.mkv', false, 0, false, 0, -1, 1.0, 0, null);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(ra.queue_depth(0), 0);
+  assert.strictEqual(revoked.length, 2);
+
+  // 3. NotAllowedError retries muted without crashing
+  playMode = 'autoplay_then_muted';
+  ra.queue(0, '/tmp/_retrom_media/m_3.webm', 'video/logo.webm', false, 0, false, 0, -1, 1.0, 0, null);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(ra.queue_depth(0), 1);
+  ra.stop(0);
+  assert.strictEqual(ra.queue_depth(0), 0);
+  assert.strictEqual(revoked.length, 3);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        harness_path = os.path.join(self.tmpdir, "test_audio_harness.js")
+        with open(harness_path, "w", encoding="utf-8") as f:
+            f.write(harness)
+        for rel_zip, tag in [("renpy8/engine8.zip", "8"), ("renpy7/engine7.zip", "7")]:
+            with zipfile.ZipFile(os.path.join(self.tmpdir, rel_zip), "r") as zf:
+                audio_js = zf.read("renpy/common/_audio.js").decode("utf-8-sig")
+            js_path = os.path.join(self.tmpdir, "runtime_audio_%s.js" % tag)
+            with open(js_path, "w", encoding="utf-8") as f:
+                f.write(audio_js)
+            res = subprocess.run(["node", harness_path, js_path], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, "Audio harness failed for %s:\n%s\n%s" % (rel_zip, res.stdout, res.stderr))
+
+    def test_build_is_deterministic(self):
+        tmpdir2 = tempfile.mkdtemp(prefix="renpy-web-det-")
+        try:
+            subprocess.run(
+                ["node", os.path.join(REPO_ROOT, "scripts", "build.mjs"), "--output", tmpdir2],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            with open(os.path.join(self.tmpdir, "build.json"), "rb") as f1, open(
+                os.path.join(tmpdir2, "build.json"), "rb"
+            ) as f2:
+                self.assertEqual(f1.read(), f2.read())
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir2, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
