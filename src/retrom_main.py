@@ -276,6 +276,98 @@ def _install_web_compat():
 
         sys.meta_path.insert(0, LegacyFinders())
 
+    # Python 2.7 Emscripten threading.pyo omits Timer, Semaphore, BoundedSemaphore,
+    # active_count/activeCount, enumerate, and main_thread. Fill them in cleanly.
+    if not hasattr(threading, "Semaphore"):
+        class _CompatSemaphore(object):
+            def __init__(self, value=1):
+                if value < 0:
+                    raise ValueError("semaphore initial value must be >= 0")
+                self._value = value
+
+            def acquire(self, blocking=True, timeout=None):
+                if self._value > 0:
+                    self._value -= 1
+                    return True
+                return False
+
+            __enter__ = acquire
+
+            def release(self):
+                self._value += 1
+
+            def __exit__(self, t, v, tb):
+                self.release()
+
+        threading.Semaphore = _CompatSemaphore
+
+    if not hasattr(threading, "BoundedSemaphore"):
+        class _CompatBoundedSemaphore(threading.Semaphore):
+            def __init__(self, value=1):
+                threading.Semaphore.__init__(self, value)
+                self._initial_value = value
+
+            def release(self):
+                if self._value >= self._initial_value:
+                    raise ValueError("Semaphore released too many times")
+                self._value += 1
+
+        threading.BoundedSemaphore = _CompatBoundedSemaphore
+
+    if not hasattr(threading, "main_thread"):
+        threading.main_thread = getattr(threading, "current_thread", lambda: None)
+    if not hasattr(threading, "active_count"):
+        threading.active_count = lambda: 1
+    if not hasattr(threading, "activeCount"):
+        threading.activeCount = threading.active_count
+    if not hasattr(threading, "enumerate"):
+        threading.enumerate = lambda: [threading.current_thread()] if hasattr(threading, "current_thread") else []
+
+    if not hasattr(threading, "Timer"):
+        class _CompatTimer(threading.Thread):
+            def __init__(self, interval, function, args=None, kwargs=None):
+                threading.Thread.__init__(self)
+                self.interval = interval
+                self.function = function
+                self.args = list(args) if args is not None else []
+                self.kwargs = dict(kwargs) if kwargs is not None else {}
+                self.finished = threading.Event()
+
+            def cancel(self):
+                self.finished.set()
+
+            def run(self):
+                if not self.finished.is_set():
+                    try:
+                        self.function(*self.args, **self.kwargs)
+                    finally:
+                        self.finished.set()
+
+            def start(self):
+                if self.finished.is_set():
+                    return
+                try:
+                    import renpy
+                    if (
+                        not renpy.game.context().init_phase
+                        and getattr(renpy.display, "interface", None) is not None
+                    ):
+                        def _deferred():
+                            if not self.finished.is_set():
+                                try:
+                                    self.function(*self.args, **self.kwargs)
+                                finally:
+                                    self.finished.set()
+                            return None
+                        renpy.invoke_in_main_thread(_deferred)
+                        return
+                except Exception:
+                    pass
+                if self.interval <= 0:
+                    self.run()
+
+        threading.Timer = _CompatTimer
+
     # Gracefully skip game-store background threads that cannot start in single-threaded WASM
     orig_start = threading.Thread.start
 
@@ -304,6 +396,53 @@ def _install_web_compat():
             return getattr(e, "errno", None) or errno.ECONNREFUSED
 
     socket.socket.connect_ex = _connect_ex_or_errno
+
+
+def _rpa_intervals_valid(pairs, limit):
+    non_empty = sorted(set((off, dlen) for off, dlen in pairs if dlen > 0))
+    if not non_empty:
+        return True
+    prev_end = 0
+    for off, dlen in non_empty:
+        if off < 34 or dlen < 0 or off + dlen > limit:
+            return False
+        if off < prev_end:
+            return False
+        prev_end = off + dlen
+    return True
+
+
+def _maybe_fix_swapped_rpa_index(index, file_header):
+    if not index or not file_header.startswith(b"RPA-3.0 "):
+        return index
+    try:
+        idx_off = int(file_header[8:24], 16)
+    except Exception:
+        return index
+    pairs = []
+    for entries in index.values():
+        for t in entries:
+            if len(t) >= 2:
+                pairs.append((t[0], t[1]))
+    if not pairs:
+        return index
+    if _rpa_intervals_valid(pairs, idx_off):
+        return index
+    swapped_pairs = [(b, a) for a, b in pairs]
+    if not _rpa_intervals_valid(swapped_pairs, idx_off):
+        return index
+    fixed = {}
+    for k, entries in index.items():
+        new_entries = []
+        for t in entries:
+            if len(t) == 2:
+                new_entries.append((t[1], t[0]))
+            elif len(t) >= 3:
+                new_entries.append((t[1], t[0]) + tuple(t[2:]))
+            else:
+                new_entries.append(t)
+        fixed[k] = new_entries
+    return fixed
 
 
 def _install_loader_hooks():
@@ -376,12 +515,13 @@ def _install_loader_hooks():
                     continue
                 with f:
                     peek, handlers = loader.archive_handlers.spec(ext)
-                    file_header = f.read(peek)
+                    file_header = f.read(max(peek, 40))
                     for header, handler in handlers:
                         if not file_header.startswith(header):
                             continue
                         f.seek(0, 0)
                         index = handler.read_index(f)
+                        index = _maybe_fix_swapped_rpa_index(index, file_header)
                         loader.archives.append((fn, index))
                         break
                 renpy.config.archives.append(stem)
@@ -423,13 +563,14 @@ def _install_loader_hooks():
                         continue
                     f = _RangeFile(rel, _manifest_files[rel])
                     with f:
-                        file_header = f.read(max_header_length)
+                        file_header = f.read(max(max_header_length, 40))
                         for handler in loader.archive_handlers:
                             handled = False
                             for header in handler.get_supported_headers():
                                 if file_header.startswith(header):
                                     f.seek(0, 0)
                                     index = handler.read_index(f)
+                                    index = _maybe_fix_swapped_rpa_index(index, file_header)
                                     loader.archives.append((prefix + handler.archive_extension, index))
                                     handled = True
                                     break
@@ -556,7 +697,7 @@ def _install_loader_hooks():
         _media_cache.append((key, out, len(data)))
         _media_by_key[key] = out
         _media_bytes[0] += len(data)
-        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 2:
+        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 1:
             old_key, old_path, old_sz = _media_cache.pop(0)
             _media_bytes[0] -= old_sz
             if _media_by_key.get(old_key) == old_path:
@@ -613,6 +754,79 @@ def _install_loader_hooks():
                     return False
                 raise AttributeError("'%s' object has no attribute '%s'" % (type(self).__name__, name))
             rpy_rev.RevertableObject.__getattr__ = _retrom_rev_getattr
+    except Exception:
+        pass
+
+    # Upstream Ren'Py Web makes renpy.invoke_in_thread a silent no-op, which deadlocks
+    # games that wait on a completion flag set by the worker (e.g. async asset preloaders).
+    # Schedule finite workers onto Ren'Py's main-thread invoke_queue during gameplay, or
+    # execute synchronously in a guarded block during init_phase.
+    try:
+        import renpy.exports.platformexports as rpy_plat_exports
+    except Exception:
+        rpy_plat_exports = None
+
+    def _retrom_invoke_in_thread(fn, *args, **kwargs):
+        def _run():
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            try:
+                renpy.exports.restart_interaction()
+            except Exception:
+                pass
+            return None
+
+        try:
+            if (
+                not renpy.game.context().init_phase
+                and getattr(renpy.display, "interface", None) is not None
+            ):
+                renpy.invoke_in_main_thread(_run)
+                return
+        except Exception:
+            pass
+        _run()
+
+    if rpy_plat_exports is not None and hasattr(rpy_plat_exports, "invoke_in_thread"):
+        rpy_plat_exports.invoke_in_thread = _retrom_invoke_in_thread
+    if hasattr(renpy, "exports") and hasattr(renpy.exports, "invoke_in_thread"):
+        renpy.exports.invoke_in_thread = _retrom_invoke_in_thread
+    if hasattr(renpy, "invoke_in_thread"):
+        renpy.invoke_in_thread = _retrom_invoke_in_thread
+
+    # Canonicalize save directory under /home/web_user/.renpy so host save sync always
+    # captures saves cleanly even when config.save_directory is None, empty, or contains
+    # Windows path separators / colons / traversal segments (e.g. "game\\saves").
+    try:
+        import renpy.savelocation as rpy_saveloc
+        orig_saveloc_init = rpy_saveloc.init
+
+        def _retrom_saveloc_init():
+            cur = getattr(renpy.config, "savedir", None)
+            if IS_PY3 and isinstance(cur, bytes):
+                cur = cur.decode("utf-8", "replace")
+            str_types = (str,) if IS_PY3 else (basestring,)
+            base = _SAVE_ROOT_PREFIX
+            needs_fix = (
+                not cur
+                or not isinstance(cur, str_types)
+                or not cur.startswith(base)
+                or "\\" in cur
+                or ":" in cur
+                or "/../" in cur
+                or cur.endswith("/..")
+            )
+            if needs_fix:
+                raw_dir = getattr(renpy.config, "save_directory", None)
+                if not raw_dir and isinstance(cur, str_types) and cur.startswith(base):
+                    raw_dir = cur[len(base):]
+                renpy.config.savedir = _canonical_savedir(raw_dir)
+            return orig_saveloc_init()
+
+        rpy_saveloc.init = _retrom_saveloc_init
     except Exception:
         pass
 
@@ -711,6 +925,28 @@ def _install_loader_hooks():
         rpy_py.py_compile = _py_compile
 
 
+_SAVE_ROOT_PREFIX = "/home/web_user/.renpy/"
+
+
+def _sanitize_save_relpath(raw):
+    if raw is None:
+        return "_default"
+    if IS_PY3 and isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = raw
+    text = text.replace("\\", "/").replace(":", "_")
+    cleaned = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    parts = [p for p in cleaned.split("/") if p and p != "." and p != ".."]
+    if not parts:
+        return "_default"
+    return "/".join(parts)
+
+
+def _canonical_savedir(save_directory=None):
+    return _SAVE_ROOT_PREFIX + _sanitize_save_relpath(save_directory)
+
+
 def main():
     _install_web_compat()
     _init_manifest()
@@ -719,6 +955,13 @@ def main():
     import renpy_entry
     import renpy
     import renpy.bootstrap
+
+    def _retrom_path_to_saves(gamedir, save_directory=None):
+        if save_directory is None:
+            save_directory = getattr(renpy.config, "save_directory", None)
+        return _canonical_savedir(save_directory)
+
+    renpy_entry.path_to_saves = _retrom_path_to_saves
 
     _orig_import_all = renpy.import_all
     _hooks_installed = [False]
