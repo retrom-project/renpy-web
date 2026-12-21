@@ -86,10 +86,14 @@ import os, sys, zipfile, tarfile
 
 out_dir = sys.argv[1]
 main_py_path = sys.argv[2]
-web8_zip = sys.argv[3]
-sdk8_tbz = sys.argv[4]
-web7_zip = sys.argv[5]
-sdk7_tbz = sys.argv[6]
+scripts_dir = sys.argv[3]
+web8_zip = sys.argv[4]
+sdk8_tbz = sys.argv[5]
+web7_zip = sys.argv[6]
+sdk7_tbz = sys.argv[7]
+
+sys.path.insert(0, scripts_dir)
+from engine_patches import apply_engine_patches
 
 main_py = open(main_py_path, "rb").read()
 
@@ -103,7 +107,7 @@ def extract_web(zip_path, dest_dir, keep_names):
 extract_web(web8_zip, os.path.join(out_dir, "renpy8"), ["renpy.js", "renpy.wasm", "renpy.data"])
 extract_web(web7_zip, os.path.join(out_dir, "renpy7"), ["index.js", "index.wasm", "pyapp.data", "pyapp-data.js", "pythonhome.data", "pythonhome-data.js"])
 
-def build_deterministic_engine_zip(sdk_tbz, out_zip):
+def build_deterministic_engine_zip(sdk_tbz, out_zip, is_renpy8):
     entries = {}
     entries["main.py"] = main_py
     entries["game/.retrom_keep"] = b""
@@ -121,6 +125,7 @@ def build_deterministic_engine_zip(sdk_tbz, out_zip):
                 if rel.endswith((".pyx", ".pxd", ".c", ".h", ".pyi", ".pyc", ".pyo")):
                     continue
                 entries[rel] = tf.extractfile(m).read()
+    apply_engine_patches(entries, is_renpy8=is_renpy8)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for rel in sorted(entries.keys()):
             zi = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
@@ -128,8 +133,8 @@ def build_deterministic_engine_zip(sdk_tbz, out_zip):
             zi.external_attr = (0o644 & 0xFFFF) << 16
             z.writestr(zi, entries[rel])
 
-build_deterministic_engine_zip(sdk8_tbz, os.path.join(out_dir, "renpy8", "engine8.zip"))
-build_deterministic_engine_zip(sdk7_tbz, os.path.join(out_dir, "renpy7", "engine7.zip"))
+build_deterministic_engine_zip(sdk8_tbz, os.path.join(out_dir, "renpy8", "engine8.zip"), is_renpy8=True)
+build_deterministic_engine_zip(sdk7_tbz, os.path.join(out_dir, "renpy7", "engine7.zip"), is_renpy8=False)
 `;
 
   await exec('python3', [
@@ -137,6 +142,7 @@ build_deterministic_engine_zip(sdk7_tbz, os.path.join(out_dir, "renpy7", "engine
     pyScript,
     outputDir,
     join(root, 'src/retrom_main.py'),
+    join(root, 'scripts'),
     upstreamPaths['renpy-8.6.2-web.zip'],
     upstreamPaths['renpy-8.6.2-sdk.tar.bz2'],
     upstreamPaths['renpy-7.8.7-web.zip'],
