@@ -800,6 +800,9 @@ def _install_loader_hooks():
     # Canonicalize save directory under /home/web_user/.renpy so host save sync always
     # captures saves cleanly even when config.save_directory is None, empty, or contains
     # Windows path separators / colons / traversal segments (e.g. "game\\saves").
+    if getattr(renpy, "__main__", None) is not None:
+        renpy.__main__.path_to_saves = _retrom_path_to_saves
+
     try:
         import renpy.savelocation as rpy_saveloc
         orig_saveloc_init = rpy_saveloc.init
@@ -947,6 +950,13 @@ def _canonical_savedir(save_directory=None):
     return _SAVE_ROOT_PREFIX + _sanitize_save_relpath(save_directory)
 
 
+def _retrom_path_to_saves(gamedir, save_directory=None):
+    if save_directory is None:
+        import renpy
+        save_directory = getattr(renpy.config, "save_directory", None)
+    return _canonical_savedir(save_directory)
+
+
 def main():
     _install_web_compat()
     _init_manifest()
@@ -955,13 +965,6 @@ def main():
     import renpy_entry
     import renpy
     import renpy.bootstrap
-
-    def _retrom_path_to_saves(gamedir, save_directory=None):
-        if save_directory is None:
-            save_directory = getattr(renpy.config, "save_directory", None)
-        return _canonical_savedir(save_directory)
-
-    renpy_entry.path_to_saves = _retrom_path_to_saves
 
     _orig_import_all = renpy.import_all
     _hooks_installed = [False]

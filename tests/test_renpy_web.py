@@ -5,6 +5,7 @@ import ast
 import hashlib
 import importlib.util
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,20 @@ class TestSaveDirectoryCanonicalization(unittest.TestCase):
         self.assertEqual(retrom_main._canonical_savedir(None), "/home/web_user/.renpy/_default")
         self.assertEqual(retrom_main._canonical_savedir("game\\saves"), "/home/web_user/.renpy/game/saves")
         self.assertEqual(retrom_main._canonical_savedir("RunawayDemonBride"), "/home/web_user/.renpy/RunawayDemonBride")
+
+    def test_path_to_saves_is_top_level_picklable_and_installed_post_backup(self):
+        # Must be picklable across pickle protocols (Ren'Py Backup.backup() pickles renpy.__main__ attrs)
+        for proto in range(0, pickle.HIGHEST_PROTOCOL + 1):
+            blob = pickle.dumps(retrom_main._retrom_path_to_saves, protocol=proto)
+            self.assertIs(pickle.loads(blob), retrom_main._retrom_path_to_saves)
+        self.assertEqual(retrom_main._retrom_path_to_saves("/game", "game\\saves"), "/home/web_user/.renpy/game/saves")
+        # Ensure main() does NOT mutate renpy_entry.path_to_saves before renpy.import_all() / Backup.backup()
+        src_path = os.path.join(REPO_ROOT, "src", "retrom_main.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        main_body = source.split("def main():", 1)[1]
+        self.assertNotIn("renpy_entry.path_to_saves", main_body)
+        self.assertIn("renpy.__main__.path_to_saves = _retrom_path_to_saves", source.split("def main():", 1)[0])
 
 
 class TestSwappedRpaDetection(unittest.TestCase):
