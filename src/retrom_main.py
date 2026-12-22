@@ -37,6 +37,10 @@ _suppress_redundant_sleep0 = [False]
 _orig_em_sleep = [None]
 
 
+def _retrom_noop_method(self, *args, **kwargs):
+    return None
+
+
 def _install_emscripten_sleep_hook():
     if emscripten is None or _orig_em_sleep[0] is not None:
         return
@@ -761,19 +765,36 @@ def _install_loader_hooks():
 
     rpy_script.Script.load_appropriate_file = _retrom_load_appropriate
 
-    # Stop cooperative startup yielding once Ren'Py transitions to graphics/gameplay
+    # Keep cooperative startup yielding active all the way through Interface.start()
+    # (fonts, cursor cache, display_start_callbacks, first-frame prep) until after_first_frame()
+    # / first draw_screen() completes — matching runtime-host.ts's !started boundary with 0%
+    # gameplay overhead. Also skip Interface.set_icon() on Web (browser canvas has no OS window
+    # icon, avoiding multi-second CPU smoothscale freezes on large config.window_icon PNGs)
     # and deduplicate redundant same-frame emscripten.sleep(0) calls inside event_peek/
-    # event_poll/event_wait immediately after draw_screen() already yielded to rAF
-    # (otherwise Chromium's >=4ms setTimeout(0) clamp causes 30-45 FPS vsync beat jitter).
+    # event_poll/event_wait immediately after draw_screen() already yielded to rAF.
     try:
         import renpy.display.core as rpy_dcore
-        orig_iface_start = getattr(rpy_dcore.Interface, "start", None)
-        if orig_iface_start is not None and not getattr(orig_iface_start, "_retrom_stop_yield", False):
-            def _retrom_iface_start(self, *args, **kwargs):
+        if hasattr(rpy_dcore.Interface, "set_icon"):
+            rpy_dcore.Interface.set_icon = _retrom_noop_method
+
+        orig_after_first = getattr(rpy_dcore.Interface, "after_first_frame", None)
+        if orig_after_first is not None and not getattr(orig_after_first, "_retrom_stop_yield", False):
+            def _retrom_after_first_frame(self, *args, **kwargs):
                 _stop_startup_yielder()
-                return orig_iface_start(self, *args, **kwargs)
-            _retrom_iface_start._retrom_stop_yield = True
-            rpy_dcore.Interface.start = _retrom_iface_start
+                return orig_after_first(self, *args, **kwargs)
+            _retrom_after_first_frame._retrom_stop_yield = True
+            rpy_dcore.Interface.after_first_frame = _retrom_after_first_frame
+
+        orig_draw_screen = getattr(rpy_dcore.Interface, "draw_screen", None)
+        if orig_draw_screen is not None and not getattr(orig_draw_screen, "_retrom_stop_yield", False):
+            def _retrom_draw_screen(self, *args, **kwargs):
+                try:
+                    return orig_draw_screen(self, *args, **kwargs)
+                finally:
+                    if _startup_yield_active[0]:
+                        _stop_startup_yielder()
+            _retrom_draw_screen._retrom_stop_yield = True
+            rpy_dcore.Interface.draw_screen = _retrom_draw_screen
 
         for _ev_method in ("event_peek", "event_poll", "event_wait"):
             _orig_ev = getattr(rpy_dcore.Interface, _ev_method, None)
@@ -789,18 +810,6 @@ def _install_loader_hooks():
                     _wrapped_ev._retrom_dedup_sleep = True
                     return _wrapped_ev
                 setattr(rpy_dcore.Interface, _ev_method, _make_ev_wrapper(_orig_ev))
-    except Exception:
-        pass
-
-    try:
-        import renpy.display.presplash as rpy_presplash
-        orig_presplash_end = getattr(rpy_presplash, "end", None)
-        if orig_presplash_end is not None and not getattr(orig_presplash_end, "_retrom_stop_yield", False):
-            def _retrom_presplash_end(*args, **kwargs):
-                _stop_startup_yielder()
-                return orig_presplash_end(*args, **kwargs)
-            _retrom_presplash_end._retrom_stop_yield = True
-            rpy_presplash.end = _retrom_presplash_end
     except Exception:
         pass
 

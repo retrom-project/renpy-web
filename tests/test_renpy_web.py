@@ -220,6 +220,7 @@ class TestStartupCooperativeYielder(unittest.TestCase):
 
     def test_startup_yielder_helpers_are_picklable(self):
         for fn in (
+            retrom_main._retrom_noop_method,
             retrom_main._install_emscripten_sleep_hook,
             retrom_main._maybe_startup_yield,
             retrom_main._note_startup_yielded,
@@ -229,6 +230,16 @@ class TestStartupCooperativeYielder(unittest.TestCase):
         ):
             blob = pickle.dumps(fn)
             self.assertIs(pickle.loads(blob), fn)
+
+    def test_web_skips_window_icon_and_stops_yielder_after_first_frame(self):
+        self.assertIsNone(retrom_main._retrom_noop_method(object()))
+        src_path = os.path.join(REPO_ROOT, "src", "retrom_main.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("rpy_dcore.Interface.set_icon = _retrom_noop_method", source)
+        self.assertIn("rpy_dcore.Interface.after_first_frame = _retrom_after_first_frame", source)
+        self.assertNotIn("rpy_dcore.Interface.start = _retrom_iface_start", source)
+        self.assertNotIn("rpy_presplash.end = _retrom_presplash_end", source)
 
     def test_emscripten_sleep_dedup_suppresses_redundant_post_raf_sleep0(self):
         calls = []
