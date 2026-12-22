@@ -220,6 +220,7 @@ class TestStartupCooperativeYielder(unittest.TestCase):
 
     def test_startup_yielder_helpers_are_picklable(self):
         for fn in (
+            retrom_main._install_emscripten_sleep_hook,
             retrom_main._maybe_startup_yield,
             retrom_main._note_startup_yielded,
             retrom_main._on_monitoring_py_start,
@@ -228,6 +229,54 @@ class TestStartupCooperativeYielder(unittest.TestCase):
         ):
             blob = pickle.dumps(fn)
             self.assertIs(pickle.loads(blob), fn)
+
+    def test_emscripten_sleep_dedup_suppresses_redundant_post_raf_sleep0(self):
+        calls = []
+        fake_clock = [10.0]
+
+        class FakeEmscripten(object):
+            def sleep(self, ms):
+                calls.append(ms)
+                fake_clock[0] += 0.0167 if ms == 0 else 0.004
+
+        orig_em = retrom_main.emscripten
+        orig_mono = retrom_main._monotonic
+        orig_saved = retrom_main._orig_em_sleep[0]
+        orig_last = retrom_main._last_browser_sleep_at[0]
+        orig_sup = retrom_main._suppress_redundant_sleep0[0]
+
+        retrom_main.emscripten = FakeEmscripten()
+        retrom_main._monotonic = lambda: fake_clock[0]
+        retrom_main._orig_em_sleep[0] = None
+        retrom_main._last_browser_sleep_at[0] = 0.0
+        retrom_main._suppress_redundant_sleep0[0] = False
+        try:
+            retrom_main._install_emscripten_sleep_hook()
+
+            # 1. draw_screen() sleep(0) is NEVER suppressed (waits for rAF and stamps clock)
+            retrom_main.emscripten.sleep(0)
+            self.assertEqual(calls, [0])
+
+            # 2. Immediate event_poll() sleep(0) within 8ms cooldown IS suppressed (0ms clamp)
+            retrom_main._suppress_redundant_sleep0[0] = True
+            fake_clock[0] += 0.0005
+            retrom_main.emscripten.sleep(0)
+            self.assertEqual(calls, [0])
+
+            # 3. event_wait() sleep(1) is NEVER suppressed (keeps idle polling responsive)
+            retrom_main.emscripten.sleep(1)
+            self.assertEqual(calls, [0, 1])
+
+            # 4. After >= 8ms without a sleep, event_poll() sleep(0) yields again (no hang)
+            fake_clock[0] += 0.010
+            retrom_main.emscripten.sleep(0)
+            self.assertEqual(calls, [0, 1, 0])
+        finally:
+            retrom_main.emscripten = orig_em
+            retrom_main._monotonic = orig_mono
+            retrom_main._orig_em_sleep[0] = orig_saved
+            retrom_main._last_browser_sleep_at[0] = orig_last
+            retrom_main._suppress_redundant_sleep0[0] = orig_sup
 
 
 class TestPython2SyntaxCompat(unittest.TestCase):

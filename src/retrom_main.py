@@ -26,11 +26,36 @@ except ImportError:
 # incurs zero overhead.
 _STARTUP_YIELD_INTERVAL_S = 0.032
 _STARTUP_YIELD_SLEEP_MS = 1
+_FRAME_YIELD_COOLDOWN_S = 0.008
 _startup_yield_active = [False]
 _startup_yield_last = [0.0]
 _startup_yield_busy = [False]
 _startup_yield_tool_id = [None]
 _startup_yield_calls = [0]
+_last_browser_sleep_at = [0.0]
+_suppress_redundant_sleep0 = [False]
+_orig_em_sleep = [None]
+
+
+def _install_emscripten_sleep_hook():
+    if emscripten is None or _orig_em_sleep[0] is not None:
+        return
+    orig = getattr(emscripten, "sleep", None)
+    if orig is None:
+        return
+    _orig_em_sleep[0] = orig
+
+    def _retrom_em_sleep(ms):
+        if ms == 0 and _suppress_redundant_sleep0[0]:
+            if (_monotonic() - _last_browser_sleep_at[0]) < _FRAME_YIELD_COOLDOWN_S:
+                return
+        orig(ms)
+        _last_browser_sleep_at[0] = _monotonic()
+
+    try:
+        emscripten.sleep = _retrom_em_sleep
+    except Exception:
+        _orig_em_sleep[0] = None
 
 
 def _maybe_startup_yield():
@@ -737,6 +762,9 @@ def _install_loader_hooks():
     rpy_script.Script.load_appropriate_file = _retrom_load_appropriate
 
     # Stop cooperative startup yielding once Ren'Py transitions to graphics/gameplay
+    # and deduplicate redundant same-frame emscripten.sleep(0) calls inside event_peek/
+    # event_poll/event_wait immediately after draw_screen() already yielded to rAF
+    # (otherwise Chromium's >=4ms setTimeout(0) clamp causes 30-45 FPS vsync beat jitter).
     try:
         import renpy.display.core as rpy_dcore
         orig_iface_start = getattr(rpy_dcore.Interface, "start", None)
@@ -746,6 +774,21 @@ def _install_loader_hooks():
                 return orig_iface_start(self, *args, **kwargs)
             _retrom_iface_start._retrom_stop_yield = True
             rpy_dcore.Interface.start = _retrom_iface_start
+
+        for _ev_method in ("event_peek", "event_poll", "event_wait"):
+            _orig_ev = getattr(rpy_dcore.Interface, _ev_method, None)
+            if _orig_ev is not None and not getattr(_orig_ev, "_retrom_dedup_sleep", False):
+                def _make_ev_wrapper(orig):
+                    def _wrapped_ev(self, *args, **kwargs):
+                        prev = _suppress_redundant_sleep0[0]
+                        _suppress_redundant_sleep0[0] = True
+                        try:
+                            return orig(self, *args, **kwargs)
+                        finally:
+                            _suppress_redundant_sleep0[0] = prev
+                    _wrapped_ev._retrom_dedup_sleep = True
+                    return _wrapped_ev
+                setattr(rpy_dcore.Interface, _ev_method, _make_ev_wrapper(_orig_ev))
     except Exception:
         pass
 
@@ -1253,6 +1296,7 @@ def _retrom_path_to_saves(gamedir, save_directory=None):
 
 
 def main():
+    _install_emscripten_sleep_hook()
     _start_startup_yielder()
     atexit.register(_stop_startup_yielder)
     _install_web_compat()
