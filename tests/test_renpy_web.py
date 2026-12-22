@@ -139,6 +139,33 @@ class TestThreadingCompat(unittest.TestCase):
             sys.modules["threading"] = orig_threading
 
 
+class TestUnsupportedVideoHeaderDetection(unittest.TestCase):
+    def test_identifies_browser_unsupported_containers(self):
+        # MPEG-1/2 PS (铜刀银剑 gui/main_menu.mpg, Singing Iris mov1.mpg, 海蓝星之梦 .mpeg)
+        self.assertTrue(retrom_main._is_browser_unsupported_video_header(b"\x00\x00\x01\xba\x21\x00\x01\x00"))
+        # MPEG-1/2 ES
+        self.assertTrue(retrom_main._is_browser_unsupported_video_header(b"\x00\x00\x01\xb3\x28\x01\xe0\x00"))
+        # RIFF AVI
+        self.assertTrue(retrom_main._is_browser_unsupported_video_header(b"RIFF\x12\x34\x56\x78AVI LIST"))
+        # ASF / WMV
+        self.assertTrue(retrom_main._is_browser_unsupported_video_header(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9"))
+        # FLV
+        self.assertTrue(retrom_main._is_browser_unsupported_video_header(b"FLV\x01\x05\x00\x00\x00\x09"))
+
+    def test_preserves_browser_playable_containers(self):
+        # WebM / Matroska EBML
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"))
+        # MP4 ISOM
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00"))
+        # Ogg Theora/Vorbis
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"))
+        # RIFF WAVE (audio, not AVI)
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(b"RIFF\x12\x34\x56\x78WAVEfmt "))
+        # Empty / None
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(b""))
+        self.assertFalse(retrom_main._is_browser_unsupported_video_header(None))
+
+
 class TestPython2SyntaxCompat(unittest.TestCase):
     def test_retrom_main_avoids_py3_only_syntax(self):
         src_path = os.path.join(REPO_ROOT, "src", "retrom_main.py")
@@ -183,6 +210,9 @@ class TestDeterministicBuildAndPatches(unittest.TestCase):
                 self.assertIn("URL.createObjectURL", audio_js)
                 self.assertIn("URL.revokeObjectURL", audio_js)
                 self.assertIn("_retromHandleVideoError", audio_js)
+                self.assertIn("_retromParkUnsupportedVideo", audio_js)
+                self.assertIn("_retromSkipUnsupportedVideo", audio_js)
+                self.assertIn("_retromIsVideoFailed", audio_js)
                 tmp_js = os.path.join(self.tmpdir, "check_%s.js" % ("8" if is_r8 else "7"))
                 with open(tmp_js, "w", encoding="utf-8") as f:
                     f.write(audio_js)
@@ -218,14 +248,16 @@ const assert = require('assert');
 
 const audioJs = fs.readFileSync(process.argv[2], 'utf8');
 const revoked = [];
+const warnings = [];
 let createdBlobs = 0;
+let readCalls = 0;
 let playMode = 'ok';
 
 const makeGain = () => ({ gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} });
 const makePanner = () => ({ pan: { value: 0, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} });
 
 const sandbox = {
-  console: { log() {}, warn() {}, debug() {} },
+  console: { log() {}, info() {}, warn(...a) { warnings.push(a.join(' ')); }, debug() {} },
   window: { location: 'http://localhost/' },
   speechSynthesis: { getVoices: () => [], cancel() {}, speak() {} },
   HTMLVideoElement: { prototype: {} },
@@ -242,7 +274,7 @@ const sandbox = {
     createObjectURL(blob) { createdBlobs += 1; return `blob:test/${createdBlobs}:${blob.type}`; },
     revokeObjectURL(u) { revoked.push(u); },
   }),
-  FS: { readFile(p) { if (p === '/missing.webm') throw new Error('ENOENT'); return new Uint8Array([1, 2, 3, 4]); } },
+  FS: { readFile(p) { readCalls += 1; if (p === '/missing.webm') throw new Error('ENOENT'); return new Uint8Array([1, 2, 3, 4]); } },
   Module: { print() {} },
   setTimeout,
   clearTimeout,
@@ -327,6 +359,50 @@ sandbox.renpyAudio.disconnectFilter = () => {};
   ra.stop(0);
   assert.strictEqual(ra.queue_depth(0), 0);
   assert.strictEqual(revoked.length, 3);
+
+  // 4. Looping unsupported video parks silent sentinel (queue_depth=2) to prevent infinite Channel.periodic retries
+  playMode = 'unsupported';
+  const warnsBeforeLoop = warnings.length;
+  const blobsBeforeLoop = createdBlobs;
+  const readsBeforeLoop = readCalls;
+  ra.set_video(1, 1, true, 'Click');
+  ra.queue(1, '/tmp/_retrom_media/m_4.mpg', 'gui/main_menu.mpg', false, 0, false, 0, -1, 1.0, 0, null);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(ra.queue_depth(1), 2);
+  assert.strictEqual(ra.playing_name(1), 'gui/main_menu.mpg');
+  assert.strictEqual(ra.get_pos(1), 0);
+  assert.strictEqual(ra.video_ready(1), false);
+  assert.strictEqual(ra._retromIsVideoFailed('gui/main_menu.mpg'), true);
+  assert.strictEqual(warnings.length, warnsBeforeLoop + 1);
+  assert.strictEqual(revoked.length, 4);
+
+  // Re-queuing the already-failed looping video does zero FS reads, zero Blobs, zero extra warnings
+  ra.queue(1, '/tmp/_retrom_media/m_4.mpg', 'gui/main_menu.mpg', false, 0, false, 0, -1, 1.0, 0, null);
+  assert.strictEqual(ra.queue_depth(1), 2);
+  assert.strictEqual(createdBlobs, blobsBeforeLoop + 1);
+  assert.strictEqual(readCalls, readsBeforeLoop + 1);
+  assert.strictEqual(warnings.length, warnsBeforeLoop + 1);
+
+  // Stopping channel clears sentinel cleanly
+  ra.stop(1);
+  assert.strictEqual(ra.queue_depth(1), 0);
+
+  // 5. Python-side pre-skip (_retromSkipUnsupportedVideo): parks depth=2 when looping, depth=0 when one-shot
+  const warnsBeforePreSkip = warnings.length;
+  ra.set_video(2, 1, true, 'Click');
+  ra._retromSkipUnsupportedVideo(2, 'gui/bg_loop.mpg');
+  assert.strictEqual(ra.queue_depth(2), 2);
+  assert.strictEqual(ra._retromIsVideoFailed('gui/bg_loop.mpg'), true);
+  assert.strictEqual(warnings.length, warnsBeforePreSkip);
+  ra.stop(2);
+  assert.strictEqual(ra.queue_depth(2), 0);
+
+  ra.set_video(3, 1, false, 'Click');
+  ra._retromSkipUnsupportedVideo(3, 'movies/cutscene.mpg');
+  assert.strictEqual(ra.queue_depth(3), 0);
+  assert.strictEqual(ra._retromIsVideoFailed('movies/cutscene.mpg'), true);
+  assert.strictEqual(warnings.length, warnsBeforePreSkip);
 })().catch(err => { console.error(err); process.exit(1); });
 """
         harness_path = os.path.join(self.tmpdir, "test_audio_harness.js")

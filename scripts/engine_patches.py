@@ -15,19 +15,115 @@ def patch_audio_js(text, is_renpy8):
     # 1. Inject small video MIME & error-recovery helpers right after renpyAudio = ...;
     helpers = """
 let _retromVideoMime = (file, name) => {
-    const candidate = String(name || file || '').toLowerCase();
+    const candidate = String(name || file || '').replace(/^<[^>]*>/, '').toLowerCase();
     if (candidate.endsWith('.webm')) return 'video/webm';
     if (candidate.endsWith('.mp4') || candidate.endsWith('.m4v')) return 'video/mp4';
     if (candidate.endsWith('.ogv') || candidate.endsWith('.ogg')) return 'video/ogg';
     return '';
 };
 
+let _retromFailedVideos = new Set();
+
+let _retromVideoKey = (file, name) => {
+    return String(name || file || '').replace(/^<[^>]*>/, '').toLowerCase();
+};
+
+let _retromParkUnsupportedVideo = (c, name, key) => {
+    c.is_playing = false;
+    c.frame_ready = false;
+    if (c.video_el !== null) {
+        try {
+            c.video_el.pause();
+            c.video_el.removeAttribute('src');
+            c.video_el.load();
+        } catch (e) {
+        }
+        if (c.media_source) {
+            try {
+                c.media_source.disconnect();
+            } catch (e) {
+            }
+            c.media_source = null;
+        }
+        c.video_size = null;
+        if (c.video_el.parentElement) {
+            c.video_el.parentElement.removeChild(c.video_el);
+        }
+        c.video_el = null;
+    }
+    const revokeItem = (q) => {
+        if (q && q._blob_url) {
+            try {
+                URL.revokeObjectURL(q._blob_url);
+            } catch (e) {
+            }
+            q._blob_url = null;
+        }
+    };
+    revokeItem(c.playing);
+    revokeItem(c.queued);
+    c.playing = {
+        name: name || '',
+        start: 0,
+        started: 0,
+        _unsupported: true,
+        _video_key: key || '',
+        draw_stats: [0, 0, 0, 0],
+        file_stats: [0, 0, 0, 0],
+    };
+    c.queued = null;
+};
+
 let _retromHandleVideoError = (c, target_q, err) => {
-    console.warn('Video playback failed, skipping:', target_q && target_q.name, err);
+    const vkey = target_q ? (target_q._video_key || _retromVideoKey(target_q._file, target_q.name)) : '';
+    const firstFailure = !vkey || !_retromFailedVideos.has(vkey);
+    if (vkey) {
+        _retromFailedVideos.add(vkey);
+    }
+    if (firstFailure) {
+        console.warn('Video playback failed, skipping:', target_q && target_q.name, err);
+    }
     c.is_playing = false;
     if (c.playing !== null && (target_q == null || c.playing === target_q)) {
+        if (c.loop) {
+            _retromParkUnsupportedVideo(c, target_q ? target_q.name : (c.playing && c.playing.name), vkey);
+            return;
+        }
+        if (c.queued !== null && vkey && (c.queued._video_key || _retromVideoKey(c.queued._file, c.queued.name)) === vkey) {
+            if (c.queued._blob_url) {
+                try {
+                    URL.revokeObjectURL(c.queued._blob_url);
+                } catch (e) {
+                }
+                c.queued._blob_url = null;
+            }
+            c.queued = null;
+        }
         video_stop(c);
         video_start(c);
+    }
+};
+
+renpyAudio._retromIsVideoFailed = (name) => {
+    const vkey = _retromVideoKey('', name);
+    return !!(vkey && _retromFailedVideos.has(vkey));
+};
+
+renpyAudio._retromSkipUnsupportedVideo = (channel, name) => {
+    const c = get_channel(channel);
+    const vkey = _retromVideoKey('', name);
+    const firstFailure = !vkey || !_retromFailedVideos.has(vkey);
+    if (vkey) {
+        _retromFailedVideos.add(vkey);
+    }
+    if (firstFailure && typeof console !== 'undefined' && console.info) {
+        console.info('Skipping browser-unsupported video:', name);
+    }
+    if (c.loop) {
+        _retromParkUnsupportedVideo(c, name, vkey);
+    } else {
+        c.queued = null;
+        video_stop(c);
     }
 };
 """
@@ -272,6 +368,13 @@ let _retromHandleVideoError = (c, target_q, err) => {
     else:
         read_video_bytes = """                vbytes = FS.readFile(file);"""
     new_queue_hdr = """    if (file.startsWith('url:') || c.video) {
+        const _vkey = _retromVideoKey(file, name);
+        if (c.video && _vkey && _retromFailedVideos.has(_vkey)) {
+            if (c.loop) {
+                _retromParkUnsupportedVideo(c, name, _vkey);
+            }
+            return;
+        }
         let url;
         let _blob_url = null;
         if (file.startsWith('url:')) {
@@ -293,12 +396,12 @@ let _retromHandleVideoError = (c, target_q, err) => {
         }"""
     text = _replace_once(text, old_queue_hdr, new_queue_hdr, "audio.js queue url/video branch")
 
-    # Attach _blob_url to video q object
+    # Attach _blob_url, _video_key, _file to video q object
     if is_renpy8:
         text = _replace_once(
             text,
             "            url: url,\n            name: name,",
-            "            url: url,\n            _blob_url: _blob_url,\n            name: name,",
+            "            url: url,\n            _blob_url: _blob_url,\n            _video_key: _vkey,\n            _file: file,\n            name: name,",
             "audio.js8 video q _blob_url",
         )
         text = _replace_once(
@@ -330,7 +433,7 @@ let _retromHandleVideoError = (c, target_q, err) => {
         text = _replace_once(
             text,
             "             url: url,\n             name : name,",
-            "             url: url,\n             _blob_url: _blob_url,\n             name : name,",
+            "             url: url,\n             _blob_url: _blob_url,\n             _video_key: _vkey,\n             _file: file,\n             name : name,",
             "audio.js7 video q _blob_url",
         )
         text = _replace_once(
@@ -347,7 +450,23 @@ let _retromHandleVideoError = (c, target_q, err) => {
             "audio.js7 video error listener",
         )
 
-    # 6. Guard c.video_el in get_pos and videoPlayPrompt catch
+    # 6. queue_depth: report full depth (2) for parked unsupported looping videos so
+    # Channel.periodic() stops re-loading and re-queuing them every tick.
+    text = _replace_once(
+        text,
+        """    if (c.playing !== null) {
+        rv += 1;
+    }""",
+        """    if (c.playing !== null) {
+        if (c.playing._unsupported) {
+            return 2;
+        }
+        rv += 1;
+    }""",
+        "audio.js queue_depth unsupported sentinel",
+    )
+
+    # 7. Guard c.video_el in get_pos and videoPlayPrompt catch
     text = _replace_once(
         text,
         """        if (c.video) {

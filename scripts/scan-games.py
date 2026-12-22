@@ -22,7 +22,8 @@ import sys
 import zipfile
 import zlib
 
-VIDEO_EXTS = (".webm", ".mp4", ".m4v", ".ogv", ".mkv", ".mpg", ".mpeg", ".avi", ".mov")
+VIDEO_EXTS = (".webm", ".mp4", ".m4v", ".ogv", ".mkv", ".mpg", ".mpeg", ".avi", ".mov", ".wmv", ".flv")
+UNSUPPORTED_CONTAINER_EXTS = (".mpg", ".mpeg", ".m2v", ".m1v", ".vob", ".avi", ".wmv", ".asf", ".flv")
 RPYC_MAGIC_86 = b"_2026-08-05"
 
 RE_KEYMAP_REMOVE = re.compile(rb"keymap\[[^\]]+\]\.remove")
@@ -100,6 +101,7 @@ def scan_zip(zip_path):
         "swapped_rpa": [],
         "custom_magic_rpa": [],
         "bundled_videos": [],
+        "unsupported_container_videos": [],
         "loose_rpy_rpyc_pairs": 0,
         "legacy_lf_rpyc_mismatches": 0,
         "save_directory": None,
@@ -127,6 +129,8 @@ def scan_zip(zip_path):
 
             if nl.endswith(VIDEO_EXTS):
                 report["bundled_videos"].append(n)
+                if nl.endswith(UNSUPPORTED_CONTAINER_EXTS):
+                    report["unsupported_container_videos"].append(n)
 
             # Detect disguised custom-magic RPA archives (.blend / .dll under game/)
             if nl.endswith((".blend", ".dll")) and zf.getinfo(n).file_size > 1024 * 1024:
@@ -134,6 +138,22 @@ def scan_zip(zip_path):
                     hdr = f.read(40)
                 if re.match(rb"^.{8}[0-9a-fA-F]{16} [0-9a-fA-F]{8}\r?\n", hdr):
                     report["custom_magic_rpa"].append({"path": n, "magic": hdr[:8].decode("latin1", "replace")})
+                    try:
+                        nl_idx = hdr.index(b"\n")
+                        hdr_str = hdr[:nl_idx].decode("ascii", "ignore").strip()
+                        idx_off = int(hdr_str[8:24], 16)
+                        with zf.open(n) as f2:
+                            f2.seek(idx_off)
+                            idx = pickle.loads(zlib.decompress(f2.read()), encoding="latin1")
+                        for k in idx.keys():
+                            kl = k.lower()
+                            if kl.endswith(VIDEO_EXTS):
+                                label = "%s:%s" % (n, k)
+                                report["bundled_videos"].append(label)
+                                if kl.endswith(UNSUPPORTED_CONTAINER_EXTS):
+                                    report["unsupported_container_videos"].append(label)
+                    except Exception:
+                        pass
 
             # Check loose .rpy + .rpyc pairs
             if nl.endswith(".rpy") and (n + "c") in name_set:
@@ -175,7 +195,10 @@ def scan_zip(zip_path):
                     for k, v in idx.items():
                         kl = k.lower()
                         if kl.endswith(VIDEO_EXTS):
-                            report["bundled_videos"].append("%s:%s" % (n, k))
+                            label = "%s:%s" % (n, k)
+                            report["bundled_videos"].append(label)
+                            if kl.endswith(UNSUPPORTED_CONTAINER_EXTS):
+                                report["unsupported_container_videos"].append(label)
                         if not kl.endswith((".rpy", ".rpyc", ".py")) or kl.startswith("tl/"):
                             continue
                         chunks = []
@@ -195,6 +218,7 @@ def scan_zip(zip_path):
                         _scan_script_blob(report, "%s:%s" % (n, k), blob, is_rpyc)
 
     report["bundled_videos"] = sorted(report["bundled_videos"])
+    report["unsupported_container_videos"] = sorted(report["unsupported_container_videos"])
     report["keymap_remove_files"] = sorted(set(report["keymap_remove_files"]))
     report["threading_timer_files"] = sorted(set(report["threading_timer_files"]))
     report["invoke_in_thread_files"] = sorted(set(report["invoke_in_thread_files"]))
@@ -250,6 +274,8 @@ def main(argv):
                 flags.append("save_dir=%s" % r["save_directory"])
             if r["bundled_videos"]:
                 flags.append("videos=%d" % len(r["bundled_videos"]))
+            if r["unsupported_container_videos"]:
+                flags.append("unsupported_videos=%d" % len(r["unsupported_container_videos"]))
             if r["legacy_lf_rpyc_mismatches"]:
                 flags.append("legacy_rpyc=%d/%d" % (r["legacy_lf_rpyc_mismatches"], r["loose_rpy_rpyc_pairs"]))
             if r["keymap_remove_files"]:

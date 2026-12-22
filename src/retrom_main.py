@@ -716,6 +716,25 @@ def _install_loader_hooks():
                 if orig_fn is not None and not getattr(orig_fn, "_retrom_staged", False):
                     def _make_wrapper(orig):
                         def _wrapped(channel, file, *args, **kwargs):
+                            if isinstance(file, _RetromUnsupportedVideo):
+                                name = args[0] if args else kwargs.get("name", file.filename)
+                                try:
+                                    if emscripten is not None:
+                                        _js_run(
+                                            "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
+                                            % (int(channel), json.dumps(str(name)))
+                                        )
+                                except Exception:
+                                    pass
+                                try:
+                                    import renpy.audio.audio as _ra
+                                    for _ch in getattr(_ra, "channels", {}).values():
+                                        if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
+                                            while name in _ch.loop:
+                                                _ch.loop.remove(name)
+                                except Exception:
+                                    pass
+                                return
                             try:
                                 file = _stage_media_file(file)
                             except Exception:
@@ -727,8 +746,109 @@ def _install_loader_hooks():
         except Exception:
             pass
 
+    _unsupported_video_names = set()
+
+    def _peek_game_bytes(name, limit=16):
+        clean = name.lstrip("/")
+        cands = [clean]
+        if not clean.lower().startswith("audio/"):
+            cands.insert(0, "audio/" + clean)
+        for cand in cands:
+            memfs_path = "/game/" + cand
+            if os.path.isfile(memfs_path):
+                try:
+                    with open(memfs_path, "rb") as mf:
+                        return mf.read(limit)
+                except Exception:
+                    pass
+            rel = _resolve_game_rel(cand)
+            if rel is not None and not rel.lower().endswith((".rpa", ".rpi")):
+                sz = _manifest_files.get(rel, 0)
+                if sz > 0:
+                    return _fetch_range(rel, 0, min(limit, sz))
+        lower_map = getattr(loader, "lower_map", None)
+        for cand in cands:
+            lookup_names = [cand]
+            if lower_map is not None:
+                mapped = lower_map.get(unicodedata.normalize("NFC", cand.lower()))
+                if mapped and mapped not in lookup_names:
+                    lookup_names.append(mapped)
+            for afn, index in loader.archives:
+                matched = None
+                for ln in lookup_names:
+                    if ln in index:
+                        matched = ln
+                        break
+                if matched is None:
+                    continue
+                rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
+                if rel is None:
+                    rel = afn.lstrip("/")
+                if rel not in _manifest_files:
+                    continue
+                parts = []
+                got = 0
+                for t in index[matched]:
+                    if got >= limit:
+                        break
+                    need = limit - got
+                    if len(t) == 1:
+                        s = t[0]
+                        b = s if isinstance(s, bytes) else s.encode("latin-1")
+                        parts.append(b[:need])
+                        got += len(parts[-1])
+                    elif len(t) == 2:
+                        offset, dlen = t
+                        take = min(need, dlen)
+                        if take > 0:
+                            parts.append(_fetch_range(rel, offset, take))
+                            got += len(parts[-1])
+                    else:
+                        offset, dlen, start = t
+                        if start:
+                            b = start if isinstance(start, bytes) else start.encode("latin-1")
+                            parts.append(b[:need])
+                            got += len(parts[-1])
+                        need = limit - got
+                        take = min(need, dlen)
+                        if take > 0:
+                            parts.append(_fetch_range(rel, offset, take))
+                            got += len(parts[-1])
+                return b"".join(parts)
+        return None
+
     try:
         import renpy.audio.audio as rpy_audio
+        orig_audio_load = getattr(rpy_audio, "load", None)
+        if orig_audio_load is not None and not getattr(orig_audio_load, "_retrom_video_precheck", False):
+            def _retrom_audio_load(fn):
+                try:
+                    str_types = (str, bytes) if IS_PY3 else (basestring,)
+                    if isinstance(fn, str_types):
+                        fn_str = fn.decode("utf-8", "replace") if (IS_PY3 and isinstance(fn, bytes)) else fn
+                        fn_low = fn_str.lower()
+                        if fn_low.endswith(_VIDEO_PRECHECK_EXTS):
+                            if fn_low in _unsupported_video_names:
+                                return _RetromUnsupportedVideo(fn_str)
+                            if emscripten is not None:
+                                failed = _js_int(
+                                    "(typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromIsVideoFailed === 'function' && renpyAudio._retromIsVideoFailed(%s)) ? 1 : 0"
+                                    % json.dumps(fn_str)
+                                )
+                                if failed:
+                                    _unsupported_video_names.add(fn_low)
+                                    return _RetromUnsupportedVideo(fn_str)
+                            hdr = _peek_game_bytes(fn_str, 16)
+                            if _is_browser_unsupported_video_header(hdr):
+                                _unsupported_video_names.add(fn_low)
+                                return _RetromUnsupportedVideo(fn_str)
+                except Exception:
+                    pass
+                return orig_audio_load(fn)
+
+            _retrom_audio_load._retrom_video_precheck = True
+            rpy_audio.load = _retrom_audio_load
+
         orig_audio_init = rpy_audio.init
 
         def _retrom_audio_init():
@@ -929,6 +1049,41 @@ def _install_loader_hooks():
 
 
 _SAVE_ROOT_PREFIX = "/home/web_user/.renpy/"
+
+_VIDEO_PRECHECK_EXTS = (
+    ".mpg", ".mpeg", ".m2v", ".m1v", ".vob",
+    ".avi", ".wmv", ".asf", ".flv", ".mkv",
+    ".webm", ".mp4", ".m4v", ".ogv", ".mov",
+)
+
+
+class _RetromUnsupportedVideo(object):
+    def __init__(self, filename):
+        self.name = filename
+        self.filename = filename
+
+    def close(self):
+        pass
+
+
+def _is_browser_unsupported_video_header(hdr):
+    if not hdr:
+        return False
+    if isinstance(hdr, bytearray):
+        hdr = bytes(hdr)
+    # MPEG-1/2 Program Stream (00 00 01 BA) or Elementary Video Stream (00 00 01 B3)
+    if hdr.startswith(b"\x00\x00\x01\xba") or hdr.startswith(b"\x00\x00\x01\xb3"):
+        return True
+    # RIFF AVI container
+    if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"AVI ":
+        return True
+    # ASF / WMV container
+    if hdr.startswith(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11"):
+        return True
+    # Flash Video (FLV) container
+    if hdr.startswith(b"FLV\x01"):
+        return True
+    return False
 
 
 def _sanitize_save_relpath(raw):
