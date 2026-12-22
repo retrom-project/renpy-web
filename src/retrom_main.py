@@ -7,14 +7,128 @@ import io
 import json
 import errno
 import atexit
+import time
 import unicodedata
 
 IS_PY3 = sys.version_info[0] >= 3
+_monotonic = getattr(time, "monotonic", time.time)
 
 try:
     import emscripten
 except ImportError:
     emscripten = None
+
+
+# Cooperative main-thread yielder active ONLY during Ren'Py startup (import_all,
+# script loading, init blocks, ATL/screen compilation) so heavy synchronous Python
+# startup work never freezes the shared browser main thread or host toolbar.
+# Automatically disabled when Interface.start() / presplash.end() runs so gameplay
+# incurs zero overhead.
+_STARTUP_YIELD_INTERVAL_S = 0.080
+_STARTUP_YIELD_SLEEP_MS = 1
+_FRAME_YIELD_COOLDOWN_S = 0.008
+_startup_yield_active = [False]
+_startup_yield_last = [0.0]
+_startup_yield_busy = [False]
+_startup_yield_tool_id = [None]
+_startup_yield_calls = [0]
+_last_browser_sleep_at = [0.0]
+_suppress_redundant_sleep0 = [False]
+_orig_em_sleep = [None]
+
+
+def _retrom_noop_method(self, *args, **kwargs):
+    return None
+
+
+def _install_emscripten_sleep_hook():
+    if emscripten is None or _orig_em_sleep[0] is not None:
+        return
+    orig = getattr(emscripten, "sleep", None)
+    if orig is None:
+        return
+    _orig_em_sleep[0] = orig
+
+    def _retrom_em_sleep(ms):
+        if ms == 0 and _suppress_redundant_sleep0[0]:
+            if (_monotonic() - _last_browser_sleep_at[0]) < _FRAME_YIELD_COOLDOWN_S:
+                return
+        orig(ms)
+        _last_browser_sleep_at[0] = _monotonic()
+
+    try:
+        emscripten.sleep = _retrom_em_sleep
+    except Exception:
+        _orig_em_sleep[0] = None
+
+
+def _maybe_startup_yield():
+    if not _startup_yield_active[0] or _startup_yield_busy[0] or emscripten is None:
+        return False
+    now = _monotonic()
+    if now - _startup_yield_last[0] < _STARTUP_YIELD_INTERVAL_S:
+        return False
+    _startup_yield_busy[0] = True
+    try:
+        emscripten.sleep(_STARTUP_YIELD_SLEEP_MS)
+        return True
+    except Exception:
+        return False
+    finally:
+        _startup_yield_last[0] = _monotonic()
+        _startup_yield_busy[0] = False
+
+
+def _note_startup_yielded():
+    if _startup_yield_active[0]:
+        _startup_yield_last[0] = _monotonic()
+
+
+def _on_monitoring_py_start(code, offset):
+    c = _startup_yield_calls[0] + 1
+    _startup_yield_calls[0] = c
+    if (c & 511) == 0:
+        _maybe_startup_yield()
+
+
+def _start_startup_yielder():
+    if _startup_yield_active[0] or emscripten is None:
+        return
+    _startup_yield_active[0] = True
+    _startup_yield_last[0] = _monotonic()
+    _startup_yield_calls[0] = 0
+    mon = getattr(sys, "monitoring", None)
+    if mon is not None:
+        for tid in (getattr(mon, "OPTIMIZER_ID", 5), 4, 3):
+            try:
+                mon.use_tool_id(tid, "retrom_startup_yield")
+                mon.register_callback(tid, mon.events.PY_START, _on_monitoring_py_start)
+                mon.set_events(tid, mon.events.PY_START)
+                _startup_yield_tool_id[0] = tid
+                break
+            except Exception:
+                continue
+
+
+def _stop_startup_yielder():
+    _startup_yield_active[0] = False
+    tid = _startup_yield_tool_id[0]
+    if tid is not None:
+        _startup_yield_tool_id[0] = None
+        mon = getattr(sys, "monitoring", None)
+        if mon is not None:
+            try:
+                mon.set_events(tid, 0)
+            except Exception:
+                pass
+            try:
+                mon.register_callback(tid, mon.events.PY_START, None)
+            except Exception:
+                pass
+            try:
+                mon.free_tool_id(tid)
+            except Exception:
+                pass
 
 
 def _js_int(code):
@@ -57,14 +171,18 @@ def _fetch_range(relpath, offset, length):
     if req_id < 0:
         err = _js_str("window.__retromLastError()")
         raise IOError("Range fetch failed for %s: %s" % (relpath, err))
-    while req_id > 0:
-        st = _js_int("window.__retromFetchStatus(%d)" % req_id)
-        if st == 1:
-            break
-        if st < 0:
-            err = _js_str("window.__retromFetchError(%d)" % req_id)
-            raise IOError("Range fetch failed for %s: %s" % (relpath, err))
-        emscripten.sleep(1)
+    if req_id == 0:
+        _maybe_startup_yield()
+    else:
+        while True:
+            st = _js_int("window.__retromFetchStatus(%d)" % req_id)
+            if st == 1:
+                break
+            if st < 0:
+                err = _js_str("window.__retromFetchError(%d)" % req_id)
+                raise IOError("Range fetch failed for %s: %s" % (relpath, err))
+            emscripten.sleep(1)
+        _note_startup_yielded()
     with open(tmp_path, "rb") as f:
         data = f.read()
     try:
@@ -276,6 +394,98 @@ def _install_web_compat():
 
         sys.meta_path.insert(0, LegacyFinders())
 
+    # Python 2.7 Emscripten threading.pyo omits Timer, Semaphore, BoundedSemaphore,
+    # active_count/activeCount, enumerate, and main_thread. Fill them in cleanly.
+    if not hasattr(threading, "Semaphore"):
+        class _CompatSemaphore(object):
+            def __init__(self, value=1):
+                if value < 0:
+                    raise ValueError("semaphore initial value must be >= 0")
+                self._value = value
+
+            def acquire(self, blocking=True, timeout=None):
+                if self._value > 0:
+                    self._value -= 1
+                    return True
+                return False
+
+            __enter__ = acquire
+
+            def release(self):
+                self._value += 1
+
+            def __exit__(self, t, v, tb):
+                self.release()
+
+        threading.Semaphore = _CompatSemaphore
+
+    if not hasattr(threading, "BoundedSemaphore"):
+        class _CompatBoundedSemaphore(threading.Semaphore):
+            def __init__(self, value=1):
+                threading.Semaphore.__init__(self, value)
+                self._initial_value = value
+
+            def release(self):
+                if self._value >= self._initial_value:
+                    raise ValueError("Semaphore released too many times")
+                self._value += 1
+
+        threading.BoundedSemaphore = _CompatBoundedSemaphore
+
+    if not hasattr(threading, "main_thread"):
+        threading.main_thread = getattr(threading, "current_thread", lambda: None)
+    if not hasattr(threading, "active_count"):
+        threading.active_count = lambda: 1
+    if not hasattr(threading, "activeCount"):
+        threading.activeCount = threading.active_count
+    if not hasattr(threading, "enumerate"):
+        threading.enumerate = lambda: [threading.current_thread()] if hasattr(threading, "current_thread") else []
+
+    if not hasattr(threading, "Timer"):
+        class _CompatTimer(threading.Thread):
+            def __init__(self, interval, function, args=None, kwargs=None):
+                threading.Thread.__init__(self)
+                self.interval = interval
+                self.function = function
+                self.args = list(args) if args is not None else []
+                self.kwargs = dict(kwargs) if kwargs is not None else {}
+                self.finished = threading.Event()
+
+            def cancel(self):
+                self.finished.set()
+
+            def run(self):
+                if not self.finished.is_set():
+                    try:
+                        self.function(*self.args, **self.kwargs)
+                    finally:
+                        self.finished.set()
+
+            def start(self):
+                if self.finished.is_set():
+                    return
+                try:
+                    import renpy
+                    if (
+                        not renpy.game.context().init_phase
+                        and getattr(renpy.display, "interface", None) is not None
+                    ):
+                        def _deferred():
+                            if not self.finished.is_set():
+                                try:
+                                    self.function(*self.args, **self.kwargs)
+                                finally:
+                                    self.finished.set()
+                            return None
+                        renpy.invoke_in_main_thread(_deferred)
+                        return
+                except Exception:
+                    pass
+                if self.interval <= 0:
+                    self.run()
+
+        threading.Timer = _CompatTimer
+
     # Gracefully skip game-store background threads that cannot start in single-threaded WASM
     orig_start = threading.Thread.start
 
@@ -304,6 +514,53 @@ def _install_web_compat():
             return getattr(e, "errno", None) or errno.ECONNREFUSED
 
     socket.socket.connect_ex = _connect_ex_or_errno
+
+
+def _rpa_intervals_valid(pairs, limit):
+    non_empty = sorted(set((off, dlen) for off, dlen in pairs if dlen > 0))
+    if not non_empty:
+        return True
+    prev_end = 0
+    for off, dlen in non_empty:
+        if off < 34 or dlen < 0 or off + dlen > limit:
+            return False
+        if off < prev_end:
+            return False
+        prev_end = off + dlen
+    return True
+
+
+def _maybe_fix_swapped_rpa_index(index, file_header):
+    if not index or not file_header.startswith(b"RPA-3.0 "):
+        return index
+    try:
+        idx_off = int(file_header[8:24], 16)
+    except Exception:
+        return index
+    pairs = []
+    for entries in index.values():
+        for t in entries:
+            if len(t) >= 2:
+                pairs.append((t[0], t[1]))
+    if not pairs:
+        return index
+    if _rpa_intervals_valid(pairs, idx_off):
+        return index
+    swapped_pairs = [(b, a) for a, b in pairs]
+    if not _rpa_intervals_valid(swapped_pairs, idx_off):
+        return index
+    fixed = {}
+    for k, entries in index.items():
+        new_entries = []
+        for t in entries:
+            if len(t) == 2:
+                new_entries.append((t[1], t[0]))
+            elif len(t) >= 3:
+                new_entries.append((t[1], t[0]) + tuple(t[2:]))
+            else:
+                new_entries.append(t)
+        fixed[k] = new_entries
+    return fixed
 
 
 def _install_loader_hooks():
@@ -376,12 +633,13 @@ def _install_loader_hooks():
                     continue
                 with f:
                     peek, handlers = loader.archive_handlers.spec(ext)
-                    file_header = f.read(peek)
+                    file_header = f.read(max(peek, 40))
                     for header, handler in handlers:
                         if not file_header.startswith(header):
                             continue
                         f.seek(0, 0)
                         index = handler.read_index(f)
+                        index = _maybe_fix_swapped_rpa_index(index, file_header)
                         loader.archives.append((fn, index))
                         break
                 renpy.config.archives.append(stem)
@@ -423,13 +681,14 @@ def _install_loader_hooks():
                         continue
                     f = _RangeFile(rel, _manifest_files[rel])
                     with f:
-                        file_header = f.read(max_header_length)
+                        file_header = f.read(max(max_header_length, 40))
                         for handler in loader.archive_handlers:
                             handled = False
                             for header in handler.get_supported_headers():
                                 if file_header.startswith(header):
                                     f.seek(0, 0)
                                     index = handler.read_index(f)
+                                    index = _maybe_fix_swapped_rpa_index(index, file_header)
                                     loader.archives.append((prefix + handler.archive_extension, index))
                                     handled = True
                                     break
@@ -496,6 +755,7 @@ def _install_loader_hooks():
     orig_load_appropriate = rpy_script.Script.load_appropriate_file
 
     def _retrom_load_appropriate(self, compiled, source_extensions, dir, fn, initcode):
+        _maybe_startup_yield()
         if dir is not None and os.path.abspath(dir).rstrip("/") == "/game":
             for ext in [compiled] + list(source_extensions):
                 rel = _resolve_game_rel(fn + ext)
@@ -504,6 +764,79 @@ def _install_loader_hooks():
         return orig_load_appropriate(self, compiled, source_extensions, dir, fn, initcode)
 
     rpy_script.Script.load_appropriate_file = _retrom_load_appropriate
+
+    # Keep cooperative startup yielding active all the way through Interface.start()
+    # (fonts, cursor cache, display_start_callbacks, first-frame prep) until after_first_frame()
+    # / first draw_screen() completes — matching runtime-host.ts's !started boundary with 0%
+    # gameplay overhead. Also skip Interface.set_icon() on Web (browser canvas has no OS window
+    # icon, avoiding multi-second CPU smoothscale freezes on large config.window_icon PNGs)
+    # and deduplicate redundant same-frame emscripten.sleep(0) calls inside event_peek/
+    # event_poll/event_wait immediately after draw_screen() already yielded to rAF.
+    try:
+        import renpy.display.core as rpy_dcore
+        if hasattr(rpy_dcore.Interface, "set_icon"):
+            rpy_dcore.Interface.set_icon = _retrom_noop_method
+
+        orig_after_first = getattr(rpy_dcore.Interface, "after_first_frame", None)
+        if orig_after_first is not None and not getattr(orig_after_first, "_retrom_stop_yield", False):
+            def _retrom_after_first_frame(self, *args, **kwargs):
+                _stop_startup_yielder()
+                return orig_after_first(self, *args, **kwargs)
+            _retrom_after_first_frame._retrom_stop_yield = True
+            rpy_dcore.Interface.after_first_frame = _retrom_after_first_frame
+
+        orig_draw_screen = getattr(rpy_dcore.Interface, "draw_screen", None)
+        if orig_draw_screen is not None and not getattr(orig_draw_screen, "_retrom_stop_yield", False):
+            def _retrom_draw_screen(self, *args, **kwargs):
+                try:
+                    return orig_draw_screen(self, *args, **kwargs)
+                finally:
+                    if _startup_yield_active[0]:
+                        _stop_startup_yielder()
+            _retrom_draw_screen._retrom_stop_yield = True
+            rpy_dcore.Interface.draw_screen = _retrom_draw_screen
+
+        for _ev_method in ("event_peek", "event_poll", "event_wait"):
+            _orig_ev = getattr(rpy_dcore.Interface, _ev_method, None)
+            if _orig_ev is not None and not getattr(_orig_ev, "_retrom_dedup_sleep", False):
+                def _make_ev_wrapper(orig):
+                    def _wrapped_ev(self, *args, **kwargs):
+                        prev = _suppress_redundant_sleep0[0]
+                        _suppress_redundant_sleep0[0] = True
+                        try:
+                            return orig(self, *args, **kwargs)
+                        finally:
+                            _suppress_redundant_sleep0[0] = prev
+                    _wrapped_ev._retrom_dedup_sleep = True
+                    return _wrapped_ev
+                setattr(rpy_dcore.Interface, _ev_method, _make_ev_wrapper(_orig_ev))
+    except Exception:
+        pass
+
+    # On Python 2.7 (no sys.monitoring), yield cooperatively at coarse init & ATL boundaries
+    if not IS_PY3:
+        try:
+            import renpy.ast as rpy_ast
+            orig_init_exec = getattr(rpy_ast.Init, "execute", None)
+            if orig_init_exec is not None and not getattr(orig_init_exec, "_retrom_yield_hook", False):
+                def _retrom_init_execute(self, *args, **kwargs):
+                    _maybe_startup_yield()
+                    return orig_init_exec(self, *args, **kwargs)
+                _retrom_init_execute._retrom_yield_hook = True
+                rpy_ast.Init.execute = _retrom_init_execute
+        except Exception:
+            pass
+        try:
+            import renpy.atl as rpy_atl
+            orig_atl_compile = getattr(rpy_atl.RawBlock, "compile", None)
+            if orig_atl_compile is not None and not getattr(orig_atl_compile, "_retrom_yield_hook", False):
+                def _retrom_atl_compile(self, *args, **kwargs):
+                    _maybe_startup_yield()
+                    return orig_atl_compile(self, *args, **kwargs)
+                _retrom_atl_compile._retrom_yield_hook = True
+                rpy_atl.RawBlock.compile = _retrom_atl_compile
+        except Exception:
+            pass
 
     # Bounded MEMFS ring cache for audio/video staged for Ren'Py's webaudio HTML5 decoder
     _media_cache = []      # list of (key, out_path, size)
@@ -556,7 +889,7 @@ def _install_loader_hooks():
         _media_cache.append((key, out, len(data)))
         _media_by_key[key] = out
         _media_bytes[0] += len(data)
-        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 2:
+        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 1:
             old_key, old_path, old_sz = _media_cache.pop(0)
             _media_bytes[0] -= old_sz
             if _media_by_key.get(old_key) == old_path:
@@ -575,6 +908,25 @@ def _install_loader_hooks():
                 if orig_fn is not None and not getattr(orig_fn, "_retrom_staged", False):
                     def _make_wrapper(orig):
                         def _wrapped(channel, file, *args, **kwargs):
+                            if isinstance(file, _RetromUnsupportedVideo):
+                                name = args[0] if args else kwargs.get("name", file.filename)
+                                try:
+                                    if emscripten is not None:
+                                        _js_run(
+                                            "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
+                                            % (int(channel), json.dumps(str(name)))
+                                        )
+                                except Exception:
+                                    pass
+                                try:
+                                    import renpy.audio.audio as _ra
+                                    for _ch in getattr(_ra, "channels", {}).values():
+                                        if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
+                                            while name in _ch.loop:
+                                                _ch.loop.remove(name)
+                                except Exception:
+                                    pass
+                                return
                             try:
                                 file = _stage_media_file(file)
                             except Exception:
@@ -586,8 +938,109 @@ def _install_loader_hooks():
         except Exception:
             pass
 
+    _unsupported_video_names = set()
+
+    def _peek_game_bytes(name, limit=16):
+        clean = name.lstrip("/")
+        cands = [clean]
+        if not clean.lower().startswith("audio/"):
+            cands.insert(0, "audio/" + clean)
+        for cand in cands:
+            memfs_path = "/game/" + cand
+            if os.path.isfile(memfs_path):
+                try:
+                    with open(memfs_path, "rb") as mf:
+                        return mf.read(limit)
+                except Exception:
+                    pass
+            rel = _resolve_game_rel(cand)
+            if rel is not None and not rel.lower().endswith((".rpa", ".rpi")):
+                sz = _manifest_files.get(rel, 0)
+                if sz > 0:
+                    return _fetch_range(rel, 0, min(limit, sz))
+        lower_map = getattr(loader, "lower_map", None)
+        for cand in cands:
+            lookup_names = [cand]
+            if lower_map is not None:
+                mapped = lower_map.get(unicodedata.normalize("NFC", cand.lower()))
+                if mapped and mapped not in lookup_names:
+                    lookup_names.append(mapped)
+            for afn, index in loader.archives:
+                matched = None
+                for ln in lookup_names:
+                    if ln in index:
+                        matched = ln
+                        break
+                if matched is None:
+                    continue
+                rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
+                if rel is None:
+                    rel = afn.lstrip("/")
+                if rel not in _manifest_files:
+                    continue
+                parts = []
+                got = 0
+                for t in index[matched]:
+                    if got >= limit:
+                        break
+                    need = limit - got
+                    if len(t) == 1:
+                        s = t[0]
+                        b = s if isinstance(s, bytes) else s.encode("latin-1")
+                        parts.append(b[:need])
+                        got += len(parts[-1])
+                    elif len(t) == 2:
+                        offset, dlen = t
+                        take = min(need, dlen)
+                        if take > 0:
+                            parts.append(_fetch_range(rel, offset, take))
+                            got += len(parts[-1])
+                    else:
+                        offset, dlen, start = t
+                        if start:
+                            b = start if isinstance(start, bytes) else start.encode("latin-1")
+                            parts.append(b[:need])
+                            got += len(parts[-1])
+                        need = limit - got
+                        take = min(need, dlen)
+                        if take > 0:
+                            parts.append(_fetch_range(rel, offset, take))
+                            got += len(parts[-1])
+                return b"".join(parts)
+        return None
+
     try:
         import renpy.audio.audio as rpy_audio
+        orig_audio_load = getattr(rpy_audio, "load", None)
+        if orig_audio_load is not None and not getattr(orig_audio_load, "_retrom_video_precheck", False):
+            def _retrom_audio_load(fn):
+                try:
+                    str_types = (str, bytes) if IS_PY3 else (basestring,)
+                    if isinstance(fn, str_types):
+                        fn_str = fn.decode("utf-8", "replace") if (IS_PY3 and isinstance(fn, bytes)) else fn
+                        fn_low = fn_str.lower()
+                        if fn_low.endswith(_VIDEO_PRECHECK_EXTS):
+                            if fn_low in _unsupported_video_names:
+                                return _RetromUnsupportedVideo(fn_str)
+                            if emscripten is not None:
+                                failed = _js_int(
+                                    "(typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromIsVideoFailed === 'function' && renpyAudio._retromIsVideoFailed(%s)) ? 1 : 0"
+                                    % json.dumps(fn_str)
+                                )
+                                if failed:
+                                    _unsupported_video_names.add(fn_low)
+                                    return _RetromUnsupportedVideo(fn_str)
+                            hdr = _peek_game_bytes(fn_str, 16)
+                            if _is_browser_unsupported_video_header(hdr):
+                                _unsupported_video_names.add(fn_low)
+                                return _RetromUnsupportedVideo(fn_str)
+                except Exception:
+                    pass
+                return orig_audio_load(fn)
+
+            _retrom_audio_load._retrom_video_precheck = True
+            rpy_audio.load = _retrom_audio_load
+
         orig_audio_init = rpy_audio.init
 
         def _retrom_audio_init():
@@ -613,6 +1066,82 @@ def _install_loader_hooks():
                     return False
                 raise AttributeError("'%s' object has no attribute '%s'" % (type(self).__name__, name))
             rpy_rev.RevertableObject.__getattr__ = _retrom_rev_getattr
+    except Exception:
+        pass
+
+    # Upstream Ren'Py Web makes renpy.invoke_in_thread a silent no-op, which deadlocks
+    # games that wait on a completion flag set by the worker (e.g. async asset preloaders).
+    # Schedule finite workers onto Ren'Py's main-thread invoke_queue during gameplay, or
+    # execute synchronously in a guarded block during init_phase.
+    try:
+        import renpy.exports.platformexports as rpy_plat_exports
+    except Exception:
+        rpy_plat_exports = None
+
+    def _retrom_invoke_in_thread(fn, *args, **kwargs):
+        def _run():
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            try:
+                renpy.exports.restart_interaction()
+            except Exception:
+                pass
+            return None
+
+        try:
+            if (
+                not renpy.game.context().init_phase
+                and getattr(renpy.display, "interface", None) is not None
+            ):
+                renpy.invoke_in_main_thread(_run)
+                return
+        except Exception:
+            pass
+        _run()
+
+    if rpy_plat_exports is not None and hasattr(rpy_plat_exports, "invoke_in_thread"):
+        rpy_plat_exports.invoke_in_thread = _retrom_invoke_in_thread
+    if hasattr(renpy, "exports") and hasattr(renpy.exports, "invoke_in_thread"):
+        renpy.exports.invoke_in_thread = _retrom_invoke_in_thread
+    if hasattr(renpy, "invoke_in_thread"):
+        renpy.invoke_in_thread = _retrom_invoke_in_thread
+
+    # Canonicalize save directory under /home/web_user/.renpy so host save sync always
+    # captures saves cleanly even when config.save_directory is None, empty, or contains
+    # Windows path separators / colons / traversal segments (e.g. "game\\saves").
+    if getattr(renpy, "__main__", None) is not None:
+        renpy.__main__.path_to_saves = _retrom_path_to_saves
+
+    try:
+        import renpy.savelocation as rpy_saveloc
+        orig_saveloc_init = rpy_saveloc.init
+
+        def _retrom_saveloc_init():
+            cur = getattr(renpy.config, "savedir", None)
+            if IS_PY3 and isinstance(cur, bytes):
+                cur = cur.decode("utf-8", "replace")
+            str_types = (str,) if IS_PY3 else (basestring,)
+            base = _SAVE_ROOT_PREFIX
+            needs_fix = (
+                not cur
+                or not isinstance(cur, str_types)
+                or not cur.startswith(base)
+                or "\\" in cur
+                or ":" in cur
+                or "/../" in cur
+                or cur.endswith("/..")
+            )
+            if needs_fix:
+                raw_dir = getattr(renpy.config, "save_directory", None)
+                if not raw_dir and isinstance(cur, str_types) and cur.startswith(base):
+                    raw_dir = cur[len(base):]
+                renpy.config.savedir = _canonical_savedir(raw_dir)
+            return orig_saveloc_init()
+
+        rpy_saveloc.init = _retrom_saveloc_init
     except Exception:
         pass
 
@@ -711,7 +1240,74 @@ def _install_loader_hooks():
         rpy_py.py_compile = _py_compile
 
 
+_SAVE_ROOT_PREFIX = "/home/web_user/.renpy/"
+
+_VIDEO_PRECHECK_EXTS = (
+    ".mpg", ".mpeg", ".m2v", ".m1v", ".vob",
+    ".avi", ".wmv", ".asf", ".flv", ".mkv",
+    ".webm", ".mp4", ".m4v", ".ogv", ".mov",
+)
+
+
+class _RetromUnsupportedVideo(object):
+    def __init__(self, filename):
+        self.name = filename
+        self.filename = filename
+
+    def close(self):
+        pass
+
+
+def _is_browser_unsupported_video_header(hdr):
+    if not hdr:
+        return False
+    if isinstance(hdr, bytearray):
+        hdr = bytes(hdr)
+    # MPEG-1/2 Program Stream (00 00 01 BA) or Elementary Video Stream (00 00 01 B3)
+    if hdr.startswith(b"\x00\x00\x01\xba") or hdr.startswith(b"\x00\x00\x01\xb3"):
+        return True
+    # RIFF AVI container
+    if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"AVI ":
+        return True
+    # ASF / WMV container
+    if hdr.startswith(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11"):
+        return True
+    # Flash Video (FLV) container
+    if hdr.startswith(b"FLV\x01"):
+        return True
+    return False
+
+
+def _sanitize_save_relpath(raw):
+    if raw is None:
+        return "_default"
+    if IS_PY3 and isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = raw
+    text = text.replace("\\", "/").replace(":", "_")
+    cleaned = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    parts = [p for p in cleaned.split("/") if p and p != "." and p != ".."]
+    if not parts:
+        return "_default"
+    return "/".join(parts)
+
+
+def _canonical_savedir(save_directory=None):
+    return _SAVE_ROOT_PREFIX + _sanitize_save_relpath(save_directory)
+
+
+def _retrom_path_to_saves(gamedir, save_directory=None):
+    if save_directory is None:
+        import renpy
+        save_directory = getattr(renpy.config, "save_directory", None)
+    return _canonical_savedir(save_directory)
+
+
 def main():
+    _install_emscripten_sleep_hook()
+    _start_startup_yielder()
+    atexit.register(_stop_startup_yielder)
     _install_web_compat()
     _init_manifest()
 
