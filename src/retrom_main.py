@@ -24,7 +24,7 @@ except ImportError:
 # startup work never freezes the shared browser main thread or host toolbar.
 # Automatically disabled when Interface.start() / presplash.end() runs so gameplay
 # incurs zero overhead.
-_STARTUP_YIELD_INTERVAL_S = 0.032
+_STARTUP_YIELD_INTERVAL_S = 0.080
 _STARTUP_YIELD_SLEEP_MS = 1
 _FRAME_YIELD_COOLDOWN_S = 0.008
 _startup_yield_active = [False]
@@ -83,7 +83,7 @@ def _note_startup_yielded():
 def _on_monitoring_py_start(code, offset):
     c = _startup_yield_calls[0] + 1
     _startup_yield_calls[0] = c
-    if (c & 63) == 0:
+    if (c & 511) == 0:
         _maybe_startup_yield()
 
 

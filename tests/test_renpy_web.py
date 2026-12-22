@@ -188,18 +188,18 @@ class TestStartupCooperativeYielder(unittest.TestCase):
                 self.assertIsNotNone(retrom_main._startup_yield_tool_id[0])
 
             def step():
-                fake_clock[0] += 0.001
+                fake_clock[0] += 0.0002
 
-            # Run enough Python calls to cross multiple 32ms intervals
-            for _ in range(256):
+            # Run enough Python calls to cross multiple 512-call / 80ms intervals
+            for _ in range(2048):
                 step()
 
             self.assertGreaterEqual(len(sleeps), 3)
             self.assertTrue(all(ms == 1 for ms in sleeps))
 
-            # Explicit _maybe_startup_yield obeys interval and yields when due
+            # Explicit _maybe_startup_yield obeys 80ms interval and yields when due
             before = len(sleeps)
-            fake_clock[0] += 0.050
+            fake_clock[0] += 0.100
             self.assertTrue(retrom_main._maybe_startup_yield())
             self.assertEqual(len(sleeps), before + 1)
 
@@ -208,7 +208,7 @@ class TestStartupCooperativeYielder(unittest.TestCase):
             self.assertFalse(retrom_main._startup_yield_active[0])
             self.assertIsNone(retrom_main._startup_yield_tool_id[0])
             stopped_count = len(sleeps)
-            for _ in range(256):
+            for _ in range(2048):
                 step()
             fake_clock[0] += 1.0
             self.assertFalse(retrom_main._maybe_startup_yield())
