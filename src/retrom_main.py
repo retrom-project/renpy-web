@@ -7,14 +7,99 @@ import io
 import json
 import errno
 import atexit
+import time
 import unicodedata
 
 IS_PY3 = sys.version_info[0] >= 3
+_monotonic = getattr(time, "monotonic", time.time)
 
 try:
     import emscripten
 except ImportError:
     emscripten = None
+
+
+# Cooperative main-thread yielder active ONLY during Ren'Py startup (import_all,
+# script loading, init blocks, ATL/screen compilation) so heavy synchronous Python
+# startup work never freezes the shared browser main thread or host toolbar.
+# Automatically disabled when Interface.start() / presplash.end() runs so gameplay
+# incurs zero overhead.
+_STARTUP_YIELD_INTERVAL_S = 0.032
+_STARTUP_YIELD_SLEEP_MS = 1
+_startup_yield_active = [False]
+_startup_yield_last = [0.0]
+_startup_yield_busy = [False]
+_startup_yield_tool_id = [None]
+_startup_yield_calls = [0]
+
+
+def _maybe_startup_yield():
+    if not _startup_yield_active[0] or _startup_yield_busy[0] or emscripten is None:
+        return False
+    now = _monotonic()
+    if now - _startup_yield_last[0] < _STARTUP_YIELD_INTERVAL_S:
+        return False
+    _startup_yield_busy[0] = True
+    try:
+        emscripten.sleep(_STARTUP_YIELD_SLEEP_MS)
+        return True
+    except Exception:
+        return False
+    finally:
+        _startup_yield_last[0] = _monotonic()
+        _startup_yield_busy[0] = False
+
+
+def _note_startup_yielded():
+    if _startup_yield_active[0]:
+        _startup_yield_last[0] = _monotonic()
+
+
+def _on_monitoring_py_start(code, offset):
+    c = _startup_yield_calls[0] + 1
+    _startup_yield_calls[0] = c
+    if (c & 63) == 0:
+        _maybe_startup_yield()
+
+
+def _start_startup_yielder():
+    if _startup_yield_active[0] or emscripten is None:
+        return
+    _startup_yield_active[0] = True
+    _startup_yield_last[0] = _monotonic()
+    _startup_yield_calls[0] = 0
+    mon = getattr(sys, "monitoring", None)
+    if mon is not None:
+        for tid in (getattr(mon, "OPTIMIZER_ID", 5), 4, 3):
+            try:
+                mon.use_tool_id(tid, "retrom_startup_yield")
+                mon.register_callback(tid, mon.events.PY_START, _on_monitoring_py_start)
+                mon.set_events(tid, mon.events.PY_START)
+                _startup_yield_tool_id[0] = tid
+                break
+            except Exception:
+                continue
+
+
+def _stop_startup_yielder():
+    _startup_yield_active[0] = False
+    tid = _startup_yield_tool_id[0]
+    if tid is not None:
+        _startup_yield_tool_id[0] = None
+        mon = getattr(sys, "monitoring", None)
+        if mon is not None:
+            try:
+                mon.set_events(tid, 0)
+            except Exception:
+                pass
+            try:
+                mon.register_callback(tid, mon.events.PY_START, None)
+            except Exception:
+                pass
+            try:
+                mon.free_tool_id(tid)
+            except Exception:
+                pass
 
 
 def _js_int(code):
@@ -57,14 +142,18 @@ def _fetch_range(relpath, offset, length):
     if req_id < 0:
         err = _js_str("window.__retromLastError()")
         raise IOError("Range fetch failed for %s: %s" % (relpath, err))
-    while req_id > 0:
-        st = _js_int("window.__retromFetchStatus(%d)" % req_id)
-        if st == 1:
-            break
-        if st < 0:
-            err = _js_str("window.__retromFetchError(%d)" % req_id)
-            raise IOError("Range fetch failed for %s: %s" % (relpath, err))
-        emscripten.sleep(1)
+    if req_id == 0:
+        _maybe_startup_yield()
+    else:
+        while True:
+            st = _js_int("window.__retromFetchStatus(%d)" % req_id)
+            if st == 1:
+                break
+            if st < 0:
+                err = _js_str("window.__retromFetchError(%d)" % req_id)
+                raise IOError("Range fetch failed for %s: %s" % (relpath, err))
+            emscripten.sleep(1)
+        _note_startup_yielded()
     with open(tmp_path, "rb") as f:
         data = f.read()
     try:
@@ -637,6 +726,7 @@ def _install_loader_hooks():
     orig_load_appropriate = rpy_script.Script.load_appropriate_file
 
     def _retrom_load_appropriate(self, compiled, source_extensions, dir, fn, initcode):
+        _maybe_startup_yield()
         if dir is not None and os.path.abspath(dir).rstrip("/") == "/game":
             for ext in [compiled] + list(source_extensions):
                 rel = _resolve_game_rel(fn + ext)
@@ -645,6 +735,56 @@ def _install_loader_hooks():
         return orig_load_appropriate(self, compiled, source_extensions, dir, fn, initcode)
 
     rpy_script.Script.load_appropriate_file = _retrom_load_appropriate
+
+    # Stop cooperative startup yielding once Ren'Py transitions to graphics/gameplay
+    try:
+        import renpy.display.core as rpy_dcore
+        orig_iface_start = getattr(rpy_dcore.Interface, "start", None)
+        if orig_iface_start is not None and not getattr(orig_iface_start, "_retrom_stop_yield", False):
+            def _retrom_iface_start(self, *args, **kwargs):
+                _stop_startup_yielder()
+                return orig_iface_start(self, *args, **kwargs)
+            _retrom_iface_start._retrom_stop_yield = True
+            rpy_dcore.Interface.start = _retrom_iface_start
+    except Exception:
+        pass
+
+    try:
+        import renpy.display.presplash as rpy_presplash
+        orig_presplash_end = getattr(rpy_presplash, "end", None)
+        if orig_presplash_end is not None and not getattr(orig_presplash_end, "_retrom_stop_yield", False):
+            def _retrom_presplash_end(*args, **kwargs):
+                _stop_startup_yielder()
+                return orig_presplash_end(*args, **kwargs)
+            _retrom_presplash_end._retrom_stop_yield = True
+            rpy_presplash.end = _retrom_presplash_end
+    except Exception:
+        pass
+
+    # On Python 2.7 (no sys.monitoring), yield cooperatively at coarse init & ATL boundaries
+    if not IS_PY3:
+        try:
+            import renpy.ast as rpy_ast
+            orig_init_exec = getattr(rpy_ast.Init, "execute", None)
+            if orig_init_exec is not None and not getattr(orig_init_exec, "_retrom_yield_hook", False):
+                def _retrom_init_execute(self, *args, **kwargs):
+                    _maybe_startup_yield()
+                    return orig_init_exec(self, *args, **kwargs)
+                _retrom_init_execute._retrom_yield_hook = True
+                rpy_ast.Init.execute = _retrom_init_execute
+        except Exception:
+            pass
+        try:
+            import renpy.atl as rpy_atl
+            orig_atl_compile = getattr(rpy_atl.RawBlock, "compile", None)
+            if orig_atl_compile is not None and not getattr(orig_atl_compile, "_retrom_yield_hook", False):
+                def _retrom_atl_compile(self, *args, **kwargs):
+                    _maybe_startup_yield()
+                    return orig_atl_compile(self, *args, **kwargs)
+                _retrom_atl_compile._retrom_yield_hook = True
+                rpy_atl.RawBlock.compile = _retrom_atl_compile
+        except Exception:
+            pass
 
     # Bounded MEMFS ring cache for audio/video staged for Ren'Py's webaudio HTML5 decoder
     _media_cache = []      # list of (key, out_path, size)
@@ -1113,6 +1253,8 @@ def _retrom_path_to_saves(gamedir, save_directory=None):
 
 
 def main():
+    _start_startup_yielder()
+    atexit.register(_stop_startup_yielder)
     _install_web_compat()
     _init_manifest()
 

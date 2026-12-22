@@ -166,6 +166,70 @@ class TestUnsupportedVideoHeaderDetection(unittest.TestCase):
         self.assertFalse(retrom_main._is_browser_unsupported_video_header(None))
 
 
+class TestStartupCooperativeYielder(unittest.TestCase):
+    def test_startup_yielder_yields_periodically_and_stops_cleanly(self):
+        sleeps = []
+        fake_clock = [0.0]
+
+        class FakeEmscripten(object):
+            def sleep(self, ms):
+                sleeps.append(ms)
+                fake_clock[0] += 0.004
+
+        orig_em = retrom_main.emscripten
+        orig_mono = retrom_main._monotonic
+        retrom_main.emscripten = FakeEmscripten()
+        retrom_main._monotonic = lambda: fake_clock[0]
+        try:
+            retrom_main._stop_startup_yielder()
+            retrom_main._start_startup_yielder()
+            self.assertTrue(retrom_main._startup_yield_active[0])
+            if hasattr(sys, "monitoring"):
+                self.assertIsNotNone(retrom_main._startup_yield_tool_id[0])
+
+            def step():
+                fake_clock[0] += 0.001
+
+            # Run enough Python calls to cross multiple 32ms intervals
+            for _ in range(256):
+                step()
+
+            self.assertGreaterEqual(len(sleeps), 3)
+            self.assertTrue(all(ms == 1 for ms in sleeps))
+
+            # Explicit _maybe_startup_yield obeys interval and yields when due
+            before = len(sleeps)
+            fake_clock[0] += 0.050
+            self.assertTrue(retrom_main._maybe_startup_yield())
+            self.assertEqual(len(sleeps), before + 1)
+
+            # Stopping disables all monitoring and future yields (0 gameplay overhead)
+            retrom_main._stop_startup_yielder()
+            self.assertFalse(retrom_main._startup_yield_active[0])
+            self.assertIsNone(retrom_main._startup_yield_tool_id[0])
+            stopped_count = len(sleeps)
+            for _ in range(256):
+                step()
+            fake_clock[0] += 1.0
+            self.assertFalse(retrom_main._maybe_startup_yield())
+            self.assertEqual(len(sleeps), stopped_count)
+        finally:
+            retrom_main._stop_startup_yielder()
+            retrom_main.emscripten = orig_em
+            retrom_main._monotonic = orig_mono
+
+    def test_startup_yielder_helpers_are_picklable(self):
+        for fn in (
+            retrom_main._maybe_startup_yield,
+            retrom_main._note_startup_yielded,
+            retrom_main._on_monitoring_py_start,
+            retrom_main._start_startup_yielder,
+            retrom_main._stop_startup_yielder,
+        ):
+            blob = pickle.dumps(fn)
+            self.assertIs(pickle.loads(blob), fn)
+
+
 class TestPython2SyntaxCompat(unittest.TestCase):
     def test_retrom_main_avoids_py3_only_syntax(self):
         src_path = os.path.join(REPO_ROOT, "src", "retrom_main.py")
