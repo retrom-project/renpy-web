@@ -1274,6 +1274,7 @@ _CJK_FONT_CANDIDATES = (
     "/game/fonts/_retrom_cjk.otf",
     "/renpy/common/_WenQuanYiMicroHei.woff2",
     "/renpy/common/_WenQuanYiMicroHei.ttf",
+    "/renpy/common/_SourceHanSansLite.ttf",
 )
 
 _EDGE_WS_RE = re.compile(u"^([\\s\\u3000]*)(.*?)([\\s\\u3000]*)$", re.S | re.U)
@@ -1284,6 +1285,10 @@ _texthook_originals = {}
 _cjk_font_loader_name = [None]
 _cjk_font_abs_path = [None]
 _retrom_memfs_font_paths = {}
+
+
+def _unwrap_func(fn):
+    return getattr(fn, "__func__", fn)
 
 
 def _text_changed(a, b):
@@ -2012,7 +2017,7 @@ def _install_cjk_font_priority():
     try:
         import renpy.text.font as rpy_font
         cur_get_font = getattr(rpy_font, "get_font", None)
-        if cur_get_font is not None and cur_get_font is not _retrom_get_font:
+        if cur_get_font is not None and _unwrap_func(cur_get_font) is not _retrom_get_font:
             _texthook_originals["get_font"] = cur_get_font
             rpy_font.get_font = _retrom_get_font
             if getattr(rpy_font, "font_cache", None):
@@ -2034,7 +2039,7 @@ def _install_cjk_font_priority():
     try:
         import renpy.translation as rpy_tl
         cur_cl = getattr(rpy_tl, "change_language", None)
-        if cur_cl is not None and cur_cl is not _retrom_change_language:
+        if cur_cl is not None and _unwrap_func(cur_cl) is not _retrom_change_language:
             _texthook_originals["change_language"] = cur_cl
             rpy_tl.change_language = _retrom_change_language
             if hasattr(renpy, "exports") and getattr(renpy.exports, "change_language", None) is cur_cl:
@@ -2060,7 +2065,7 @@ def _install_texthook_runtime_hooks():
         # 1. Chain say_menu_text_filter (dialogue + menu items before tokenization)
         try:
             cur_filter = getattr(renpy.config, "say_menu_text_filter", None)
-            if cur_filter is not _retrom_say_menu_text_filter:
+            if _unwrap_func(cur_filter) is not _retrom_say_menu_text_filter:
                 _texthook_originals["say_menu_text_filter"] = cur_filter
                 renpy.config.say_menu_text_filter = _retrom_say_menu_text_filter
                 if cur_filter is None and hasattr(renpy.config, "use_menu_text_filter"):
@@ -2069,27 +2074,31 @@ def _install_texthook_runtime_hooks():
             pass
 
         # 2. Wrap ADVCharacter (prefix_suffix, __call__, __str__) and display_say
+        #    Note: On Python 2.7 (Ren'Py 7), getattr(cls, method_name) returns an
+        #    unbound instancemethod whose __func__ is the underlying function.
+        #    Always compare and store the unwrapped function to stay idempotent
+        #    across repeated hook passes (post_init / config.post_init / after_load).
         try:
             import renpy.character as rpy_char
             adv_cls = getattr(rpy_char, "ADVCharacter", None)
             if adv_cls is not None:
-                cur_ps = getattr(adv_cls, "prefix_suffix", None)
+                cur_ps = _unwrap_func(getattr(adv_cls, "prefix_suffix", None))
                 if cur_ps is not None and cur_ps is not _retrom_adv_prefix_suffix:
                     _texthook_originals["adv_prefix_suffix"] = cur_ps
                     adv_cls.prefix_suffix = _retrom_adv_prefix_suffix
 
-                cur_call = getattr(adv_cls, "__call__", None)
+                cur_call = _unwrap_func(getattr(adv_cls, "__call__", None))
                 if cur_call is not None and cur_call is not _retrom_adv_call:
                     _texthook_originals["adv_call"] = cur_call
                     adv_cls.__call__ = _retrom_adv_call
 
-                cur_str = getattr(adv_cls, "__str__", None)
+                cur_str = _unwrap_func(getattr(adv_cls, "__str__", None))
                 if cur_str is not None and cur_str is not _retrom_adv_str:
                     _texthook_originals["adv_str"] = cur_str
                     adv_cls.__str__ = _retrom_adv_str
 
             cur_ds = getattr(rpy_char, "display_say", None)
-            if cur_ds is not None and cur_ds is not _retrom_display_say:
+            if cur_ds is not None and _unwrap_func(cur_ds) is not _retrom_display_say:
                 _texthook_originals["display_say"] = cur_ds
                 rpy_char.display_say = _retrom_display_say
                 if hasattr(renpy, "exports") and getattr(renpy.exports, "display_say", None) is cur_ds:
@@ -2103,7 +2112,7 @@ def _install_texthook_runtime_hooks():
         try:
             exports = getattr(renpy, "exports", None)
             cur_dm = getattr(exports, "display_menu", None) if exports is not None else None
-            if cur_dm is not None and cur_dm is not _retrom_display_menu:
+            if cur_dm is not None and _unwrap_func(cur_dm) is not _retrom_display_menu:
                 _texthook_originals["display_menu"] = cur_dm
                 exports.display_menu = _retrom_display_menu
                 if getattr(renpy, "display_menu", None) is cur_dm:
@@ -2123,7 +2132,7 @@ def _install_texthook_runtime_hooks():
         # 4. Chain config.replace_text (UI screens / textbuttons / fallback)
         try:
             cur_rt = getattr(renpy.config, "replace_text", None)
-            if cur_rt is not _retrom_replace_text:
+            if _unwrap_func(cur_rt) is not _retrom_replace_text:
                 _texthook_originals["replace_text"] = cur_rt
                 renpy.config.replace_text = _retrom_replace_text
         except Exception:
@@ -2169,7 +2178,7 @@ def _init_texthook():
         if isinstance(post_init, list) and _retrom_texthook_post_init not in post_init:
             post_init.append(_retrom_texthook_post_init)
         cur_cpi = getattr(renpy.config, "post_init", None)
-        if cur_cpi is not None and cur_cpi is not _retrom_config_post_init:
+        if cur_cpi is not None and _unwrap_func(cur_cpi) is not _retrom_config_post_init:
             _texthook_originals["config_post_init"] = cur_cpi
             renpy.config.post_init = _retrom_config_post_init
     except Exception:

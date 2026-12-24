@@ -121,6 +121,8 @@ def build_deterministic_engine_zip(sdk_tbz, out_zip, is_renpy8):
             rel = parts[1]
             if rel == "renpy.py":
                 entries["renpy_entry.py"] = tf.extractfile(m).read()
+            elif not is_renpy8 and rel == "sdk-fonts/SourceHanSansLite.ttf":
+                entries["renpy/common/_SourceHanSansLite.ttf"] = tf.extractfile(m).read()
             elif rel.startswith("renpy/"):
                 if rel.endswith((".pyx", ".pxd", ".c", ".h", ".pyi", ".pyc", ".pyo")):
                     continue

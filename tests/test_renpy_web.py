@@ -790,6 +790,51 @@ class TestRetromTextHookAndCjkFont(unittest.TestCase):
         self.assertIs(renpy_mod.config.replace_text, retrom_main._retrom_replace_text)
         self.assertEqual(renpy_mod.config.replace_text("Start"), "开始")
 
+        # 6. Python 2.7 unbound-method simulation: getattr(ADVCharacter, "__call__")
+        #    returns a fresh wrapper object with .__func__ pointing to the function.
+        #    Repeated hook passes must remain idempotent and never recurse infinitely.
+        class _Py2UnboundMethod(object):
+            def __init__(self, fn):
+                self.__func__ = fn
+
+            def __call__(self, *args, **kwargs):
+                return self.__func__(*args, **kwargs)
+
+        class _Py2AdvMeta(type):
+            def __getattribute__(cls, name):
+                val = super(_Py2AdvMeta, cls).__getattribute__(name)
+                if name in ("__call__", "prefix_suffix", "__str__") and callable(val):
+                    return _Py2UnboundMethod(val)
+                return val
+
+        class _Py2ADVCharacter(metaclass=_Py2AdvMeta):
+            def __init__(self, name):
+                self.name = name
+                self.calls = []
+
+            def prefix_suffix(self, thing, prefix, body, suffix):
+                return "%s%s%s" % (prefix, body, suffix)
+
+            def __call__(self, what, *args, **kwargs):
+                self.calls.append((self.prefix_suffix("who", "[", self.name, "]"), what))
+                return what
+
+            def __str__(self):
+                return self.name
+
+        renpy_mod.character.ADVCharacter = _Py2ADVCharacter
+        retrom_main._texthook_originals.pop("adv_call", None)
+        retrom_main._texthook_originals.pop("adv_prefix_suffix", None)
+        retrom_main._texthook_originals.pop("adv_str", None)
+        # Install three times (simulating config.post_init + post_init + after_load)
+        retrom_main._install_texthook_runtime_hooks()
+        retrom_main._install_texthook_runtime_hooks()
+        retrom_main._install_texthook_runtime_hooks()
+        py2_char = _Py2ADVCharacter("あかね")
+        self.assertEqual(py2_char("直接呼び出し"), "直接调用")
+        self.assertEqual(py2_char.calls[-1], ("[茜]", "直接调用"))
+        self.assertEqual(str(py2_char), "茜")
+
     def test_cjk_font_priority_renpy8_and_renpy7(self):
         with tempfile.TemporaryDirectory(prefix="renpy-cjk-font-") as td:
             host_ttf = os.path.join(td, "_retrom_cjk_font.ttf")
@@ -1225,6 +1270,11 @@ sandbox.renpyAudio.disconnectFilter = () => {};
                 os.path.join(tmpdir2, "build.json"), "rb"
             ) as f2:
                 self.assertEqual(f1.read(), f2.read())
+            # Verify Ren'Py 7 bundles built-in CJK fallback font from the Ren'Py 7 SDK
+            with zipfile.ZipFile(os.path.join(self.tmpdir, "renpy7", "engine7.zip"), "r") as z7:
+                self.assertIn("renpy/common/_SourceHanSansLite.ttf", z7.namelist())
+            with zipfile.ZipFile(os.path.join(self.tmpdir, "renpy8", "engine8.zip"), "r") as z8:
+                self.assertIn("renpy/common/_WenQuanYiMicroHei.woff2", z8.namelist())
         finally:
             import shutil
             shutil.rmtree(tmpdir2, ignore_errors=True)
