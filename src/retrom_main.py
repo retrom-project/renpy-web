@@ -5,6 +5,7 @@ import sys
 import os
 import io
 import re
+import struct
 import json
 import errno
 import atexit
@@ -1272,10 +1273,25 @@ _CJK_FONT_CANDIDATES = (
     "/_retrom_cjk_font.ttc",
     "/game/fonts/_retrom_cjk.ttf",
     "/game/fonts/_retrom_cjk.otf",
+    "/renpy/common/_NotoSansSC-Regular.otf",
     "/renpy/common/_WenQuanYiMicroHei.woff2",
     "/renpy/common/_WenQuanYiMicroHei.ttf",
-    "/renpy/common/_SourceHanSansLite.ttf",
 )
+
+# Representative Simplified-Chinese-only GB2312 L1 + L2 characters + VN punctuation
+# missing from Latin fonts, Japanese-only fonts, Traditional-only fonts, and Ren'Py 7
+# SDK's subsetted SourceHanSansLite.ttf (missing U+9CB7, U+00B7, U+266A).
+# L1 SC: 这为说们爱语体国龙风鱼烧
+# L2 SC: 鲷鳄鳞鲤鹭鹤
+# Punct: · (U+00B7), ♪ (U+266A)
+_SC_PROBE_CODEPOINTS = (
+    0x8FD9, 0x4E3A, 0x8BF4, 0x4EEC, 0x7231, 0x8BED,
+    0x4F53, 0x56FD, 0x9F99, 0x98CE, 0x9C7C, 0x70E7,
+    0x9CB7, 0x9CC4, 0x9CDE, 0x9CA4, 0x9E6D, 0x9E64,
+    0x00B7, 0x266A,
+)
+_SFNT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
+_SFNT_MAX_CMAP_BYTES = 16 * 1024 * 1024
 
 _EDGE_WS_RE = re.compile(u"^([\\s\\u3000]*)(.*?)([\\s\\u3000]*)$", re.S | re.U)
 _OUTER_TAG_RE = re.compile(u"^(\\{[^{}]+\\})([^{}]+)(\\{/[^{}]+\\})$", re.S | re.U)
@@ -1285,6 +1301,7 @@ _texthook_originals = {}
 _cjk_font_loader_name = [None]
 _cjk_font_abs_path = [None]
 _retrom_memfs_font_paths = {}
+_font_sc_support_cache = {}
 
 
 def _unwrap_func(fn):
@@ -1917,6 +1934,317 @@ def _retrom_display_menu(*args, **kwargs):
     return orig(*args, **kwargs)
 
 
+def _cmap_fmt12_has_cp(cmap_buf, sub_off, num_groups, cp):
+    base = sub_off + 16
+    avail = (len(cmap_buf) - base) // 12
+    if num_groups > avail:
+        num_groups = avail
+    if num_groups <= 0:
+        return False
+    lo = 0
+    hi = num_groups - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        start_c, end_c, start_g = struct.unpack_from(">III", cmap_buf, base + mid * 12)
+        if cp < start_c:
+            hi = mid - 1
+        elif cp > end_c:
+            lo = mid + 1
+        else:
+            return (start_g + (cp - start_c)) != 0
+    return False
+
+
+def _cmap_fmt4_has_cp(cmap_buf, sub_off, seg_count, cp):
+    if cp < 0 or cp > 0xFFFF or seg_count <= 0:
+        return False
+    seg_count_x2 = seg_count * 2
+    end_codes_off = sub_off + 14
+    start_codes_off = end_codes_off + seg_count_x2 + 2
+    id_delta_off = start_codes_off + seg_count_x2
+    id_range_off = id_delta_off + seg_count_x2
+    if id_range_off + seg_count_x2 > len(cmap_buf):
+        return False
+    lo = 0
+    hi = seg_count - 1
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        ec = struct.unpack_from(">H", cmap_buf, end_codes_off + mid * 2)[0]
+        if cp > ec:
+            lo = mid + 1
+        else:
+            hi = mid
+    i = lo
+    ec = struct.unpack_from(">H", cmap_buf, end_codes_off + i * 2)[0]
+    if cp > ec:
+        return False
+    sc = struct.unpack_from(">H", cmap_buf, start_codes_off + i * 2)[0]
+    if cp < sc or (sc == 0xFFFF and ec == 0xFFFF):
+        return False
+    delta = struct.unpack_from(">h", cmap_buf, id_delta_off + i * 2)[0]
+    ro_pos = id_range_off + i * 2
+    ro = struct.unpack_from(">H", cmap_buf, ro_pos)[0]
+    if ro == 0:
+        gid = (cp + delta) & 0xFFFF
+    else:
+        glyph_pos = ro_pos + ro + (cp - sc) * 2
+        if glyph_pos + 2 > len(cmap_buf):
+            return False
+        raw_gid = struct.unpack_from(">H", cmap_buf, glyph_pos)[0]
+        gid = ((raw_gid + delta) & 0xFFFF) if raw_gid != 0 else 0
+    return gid != 0
+
+
+def _cmap_table_supports_codepoints(cmap_buf, codepoints):
+    if isinstance(cmap_buf, bytearray):
+        cmap_buf = bytes(cmap_buf)
+    cmap_len = len(cmap_buf)
+    if cmap_len < 4:
+        return False
+    _ver, num_sub = struct.unpack_from(">HH", cmap_buf, 0)
+    max_sub = (cmap_len - 4) // 8
+    if num_sub > max_sub:
+        num_sub = max_sub
+    best_fmt12 = None
+    best_fmt12_rank = -1
+    best_fmt4 = None
+    best_fmt4_rank = -1
+    fmt12_prios = {(3, 10): 3, (0, 4): 2, (0, 6): 1}
+    fmt4_prios = {(3, 1): 6, (0, 3): 5, (0, 4): 4, (0, 2): 3, (0, 1): 2, (0, 0): 1}
+    for idx in range(num_sub):
+        pid, eid, rel_off = struct.unpack_from(">HHI", cmap_buf, 4 + idx * 8)
+        if rel_off + 2 > cmap_len:
+            continue
+        fmt = struct.unpack_from(">H", cmap_buf, rel_off)[0]
+        if fmt == 12:
+            rank = fmt12_prios.get((pid, eid), 0)
+            if rank > best_fmt12_rank and rel_off + 16 <= cmap_len:
+                num_groups = struct.unpack_from(">I", cmap_buf, rel_off + 12)[0]
+                if num_groups > 0:
+                    best_fmt12 = (rel_off, num_groups)
+                    best_fmt12_rank = rank
+        elif fmt == 4:
+            rank = fmt4_prios.get((pid, eid), 0)
+            if rank > best_fmt4_rank and rel_off + 14 <= cmap_len:
+                seg_count_x2 = struct.unpack_from(">H", cmap_buf, rel_off + 6)[0]
+                seg_count = seg_count_x2 // 2
+                if seg_count > 0:
+                    best_fmt4 = (rel_off, seg_count)
+                    best_fmt4_rank = rank
+    if best_fmt12 is not None:
+        sub_off, num_groups = best_fmt12
+        for cp in codepoints:
+            if not _cmap_fmt12_has_cp(cmap_buf, sub_off, num_groups, cp):
+                return False
+        return True
+    if best_fmt4 is not None:
+        sub_off, seg_count = best_fmt4
+        for cp in codepoints:
+            if not _cmap_fmt4_has_cp(cmap_buf, sub_off, seg_count, cp):
+                return False
+        return True
+    return False
+
+
+def _sfnt_stream_supports_codepoints(stream, codepoints=_SC_PROBE_CODEPOINTS, face_index=0):
+    try:
+        stream.seek(0)
+        hdr = stream.read(12)
+        if isinstance(hdr, bytearray):
+            hdr = bytes(hdr)
+        if not hdr or len(hdr) < 12:
+            return False
+        magic = hdr[:4]
+        if magic == b"ttcf":
+            num_fonts = struct.unpack_from(">I", hdr, 8)[0]
+            if face_index < 0 or face_index >= num_fonts:
+                return False
+            stream.seek(12 + face_index * 4)
+            off_bytes = stream.read(4)
+            if isinstance(off_bytes, bytearray):
+                off_bytes = bytes(off_bytes)
+            if not off_bytes or len(off_bytes) < 4:
+                return False
+            sfnt_off = struct.unpack_from(">I", off_bytes, 0)[0]
+            stream.seek(sfnt_off)
+            hdr = stream.read(12)
+            if isinstance(hdr, bytearray):
+                hdr = bytes(hdr)
+            if not hdr or len(hdr) < 12:
+                return False
+            magic = hdr[:4]
+        if magic not in _SFNT_MAGICS:
+            return False
+        num_tables = struct.unpack_from(">H", hdr, 4)[0]
+        if num_tables <= 0 or num_tables > 4096:
+            return False
+        dir_bytes = stream.read(num_tables * 16)
+        if isinstance(dir_bytes, bytearray):
+            dir_bytes = bytes(dir_bytes)
+        if not dir_bytes:
+            return False
+        actual_tables = len(dir_bytes) // 16
+        cmap_off = None
+        cmap_len = 0
+        for i in range(actual_tables):
+            pos = i * 16
+            if dir_bytes[pos:pos + 4] == b"cmap":
+                cmap_off, cmap_len = struct.unpack_from(">II", dir_bytes, pos + 8)
+                break
+        if cmap_off is None or cmap_len < 4 or cmap_len > _SFNT_MAX_CMAP_BYTES:
+            return False
+        stream.seek(cmap_off)
+        cmap_buf = stream.read(cmap_len)
+        if not cmap_buf or len(cmap_buf) < 4:
+            return False
+        return _cmap_table_supports_codepoints(cmap_buf, codepoints)
+    except Exception:
+        return False
+
+
+def _sfnt_bytes_supports_codepoints(data, codepoints=_SC_PROBE_CODEPOINTS, face_index=0):
+    if isinstance(data, bytearray):
+        data = bytes(data)
+    if not data:
+        return False
+    return _sfnt_stream_supports_codepoints(io.BytesIO(data), codepoints=codepoints, face_index=face_index)
+
+
+def _split_font_face_index(fn_text):
+    face_index = 0
+    load_fn = fn_text
+    if u"@" in fn_text:
+        idx_part, rest = fn_text.split(u"@", 1)
+        if idx_part and idx_part.isdigit() and rest:
+            face_index = int(idx_part)
+            load_fn = rest
+    return face_index, load_fn
+
+
+def _font_supports_sc(fn):
+    if not isinstance(fn, _STR_TYPES) or not fn:
+        return False
+    fn_text = _to_text(fn)
+    if not fn_text:
+        return False
+    active_cjk = _cjk_font_loader_name[0]
+    if active_cjk and not _text_changed(fn_text, active_cjk):
+        return True
+    cached = _font_sc_support_cache.get(fn_text)
+    if cached is not None:
+        return cached
+    face_index, load_fn = _split_font_face_index(fn_text)
+    if load_fn.lower().endswith(u".woff2"):
+        _font_sc_support_cache[fn_text] = False
+        return False
+    supported = False
+    font_file = None
+    try:
+        import renpy.loader as rpy_loader
+        loader_fn = getattr(rpy_loader, "load", None)
+        if loader_fn is not None:
+            try:
+                font_file = loader_fn(load_fn, directory="fonts")
+            except TypeError:
+                font_file = loader_fn(load_fn)
+            if font_file is not None:
+                supported = _sfnt_stream_supports_codepoints(
+                    font_file, _SC_PROBE_CODEPOINTS, face_index=face_index
+                )
+    except Exception:
+        supported = False
+    finally:
+        if font_file is not None:
+            close_fn = getattr(font_file, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    _font_sc_support_cache[fn_text] = supported
+    return supported
+
+
+def _resolve_font_alias(fn):
+    try:
+        import renpy
+        fnm = getattr(renpy.config, "font_name_map", None)
+        if isinstance(fnm, dict) and fn in fnm:
+            return fnm[fn]
+    except Exception:
+        pass
+    return fn
+
+
+def _resolve_font_replacement(fn, bold, italics):
+    try:
+        import renpy
+        frm = getattr(renpy.config, "font_replacement_map", None)
+        if isinstance(frm, dict):
+            return frm.get((fn, bold, italics), (fn, bold, italics))
+    except Exception:
+        pass
+    return (fn, bold, italics)
+
+
+def _is_registered_image_font(fn, size=None, bold=False, italics=False):
+    try:
+        import renpy.text.font as rpy_font
+    except Exception:
+        return False
+    image_fonts = getattr(rpy_font, "image_fonts", None)
+    rep_fn, rep_bold, rep_italics = _resolve_font_replacement(fn, bold, italics)
+    if size is not None:
+        if isinstance(image_fonts, dict) and (rep_fn, size, rep_bold, rep_italics) in image_fonts:
+            return True
+        return False
+    names = getattr(rpy_font, "image_font_names", None)
+    if names and (fn in names or rep_fn in names):
+        return True
+    if isinstance(image_fonts, dict):
+        for key in image_fonts:
+            if isinstance(key, tuple) and len(key) >= 1 and (key[0] == fn or key[0] == rep_fn):
+                return True
+    return False
+
+
+def _should_preserve_font(fn, size=None, bold=False, italics=False):
+    if not isinstance(fn, _STR_TYPES) or not fn:
+        return True
+    fn_text = _to_text(fn)
+    if not fn_text:
+        return True
+    target_fn = _cjk_font_loader_name[0]
+    if target_fn and not _text_changed(fn_text, target_fn):
+        return True
+    if u"twemoji" in fn_text.lower():
+        return True
+    if size is None:
+        aliased = _resolve_font_alias(fn)
+        if not isinstance(aliased, _STR_TYPES) or not aliased:
+            return True
+        if aliased != fn:
+            fn = aliased
+            fn_text = _to_text(fn)
+            if not fn_text or u"twemoji" in fn_text.lower():
+                return True
+            if target_fn and not _text_changed(fn_text, target_fn):
+                return True
+    rep_fn, _rep_bold, _rep_italics = _resolve_font_replacement(fn, bold, italics)
+    if not isinstance(rep_fn, _STR_TYPES) or not rep_fn:
+        return True
+    rep_text = _to_text(rep_fn)
+    if rep_text and u"twemoji" in rep_text.lower():
+        return True
+    if target_fn and rep_text and not _text_changed(rep_text, target_fn):
+        return True
+    if _is_registered_image_font(fn, size=size, bold=bold, italics=italics):
+        return True
+    if _font_supports_sc(rep_fn):
+        return True
+    return False
+
+
 def _retrom_get_font(fn, size, bold, italics, *args, **kwargs):
     orig = _texthook_originals["get_font"]
     target_fn = _cjk_font_loader_name[0]
@@ -1927,14 +2255,12 @@ def _retrom_get_font(fn, size, bold, italics, *args, **kwargs):
         and target_fn
         and isinstance(fn, _STR_TYPES)
         and fn
-        and _text_changed(_to_text(fn), target_fn)
+        and not _should_preserve_font(fn, size=size, bold=bold, italics=italics)
     ):
-        fn_text = _to_text(fn)
-        if fn_text and u"twemoji" not in fn_text.lower():
-            try:
-                return orig(target_fn, size, bold, italics, *args, **kwargs)
-            except Exception:
-                pass
+        try:
+            return orig(target_fn, size, bold, italics, *args, **kwargs)
+        except Exception:
+            pass
     return orig(fn, size, bold, italics, *args, **kwargs)
 
 
@@ -1951,7 +2277,13 @@ def _apply_cjk_font_styles(rebuild=False):
         style_ns = getattr(store, "style", None) if store is not None else None
         default_style = getattr(style_ns, "default", None) if style_ns is not None else None
         if default_style is not None:
-            default_style.font = cjk_font
+            cur_default = getattr(default_style, "font", None)
+            if cur_default is None or (
+                isinstance(cur_default, _STR_TYPES)
+                and cur_default
+                and not _should_preserve_font(cur_default)
+            ):
+                default_style.font = cjk_font
     except Exception:
         pass
     try:
@@ -1974,8 +2306,7 @@ def _apply_cjk_font_styles(rebuild=False):
                         except Exception:
                             pass
                     elif isinstance(cur_val, _STR_TYPES) and cur_val:
-                        cur_text = _to_text(cur_val)
-                        if cur_text and u"twemoji" not in cur_text.lower() and _text_changed(cur_text, cjk_font):
+                        if not _should_preserve_font(cur_val):
                             try:
                                 setattr(gui_ns, attr, cjk_font)
                             except Exception:

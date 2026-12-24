@@ -9,6 +9,7 @@ by renpy-web (or upstream blockers), including:
   - Loose .rpy + .rpyc pairs with legacy MD5 digest differences
   - config.keymap[...].remove(...) calls (cross-version default keymap drift)
   - threading.Timer / threading imports & renpy.invoke_in_thread calls
+  - Bundled fonts (SFNT cmap GB2312 L1+L2 + punctuation coverage) and image fonts (BMFont/SFont/MudgeFont)
   - Native DLL/Steam DRM indicators
 """
 
@@ -24,6 +25,8 @@ import zlib
 
 VIDEO_EXTS = (".webm", ".mp4", ".m4v", ".ogv", ".mkv", ".mpg", ".mpeg", ".avi", ".mov", ".wmv", ".flv")
 UNSUPPORTED_CONTAINER_EXTS = (".mpg", ".mpeg", ".m2v", ".m1v", ".vob", ".avi", ".wmv", ".asf", ".flv")
+FONT_EXTS = (".ttf", ".otf", ".ttc", ".woff2")
+IMAGE_FONT_EXTS = (".fnt",)
 RPYC_MAGIC_86 = b"_2026-08-05"
 
 RE_KEYMAP_REMOVE = re.compile(rb"keymap\[[^\]]+\]\.remove")
@@ -31,6 +34,156 @@ RE_THREADING_TIMER = re.compile(rb"(?:from\s+threading\s+import[^\n]*\bTimer\b|t
 RE_INVOKE_THREAD = re.compile(rb"invoke_in_thread")
 RE_SAVE_DIR_ASSIGN = re.compile(rb"save_directory\s*=\s*([^\r\n#]+)")
 RE_MOVIE_CALL = re.compile(rb"(?:Movie\(|movie_cutscene|movie_start)")
+RE_IMAGE_FONT_REG = re.compile(rb"register_(?:bmfont|sfont|mudgefont)\s*\(")
+
+_SFNT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
+_GB2312_CACHE = None
+_SC_PUNCT_CHARS = (("\u00b7", 0x00B7), ("\u266a", 0x266A))
+
+
+def gb2312_l1_l2_codepoints():
+    """Return sorted list of all 6,763 GB2312 Level-1 + Level-2 hanzi codepoints."""
+    global _GB2312_CACHE
+    if _GB2312_CACHE is not None:
+        return _GB2312_CACHE
+    cps = []
+    for row in range(16, 88):
+        for col in range(1, 95):
+            raw = bytes([0xA0 + row, 0xA0 + col])
+            try:
+                ch = raw.decode("gb2312")
+            except UnicodeDecodeError:
+                continue
+            if len(ch) == 1:
+                cps.append(ord(ch))
+    _GB2312_CACHE = tuple(cps)
+    return _GB2312_CACHE
+
+
+def extract_sfnt_codepoints(data, face_index=0):
+    """Extract mapped Unicode codepoints from a TTF/OTF/TTC binary (cmap format 4 & 12)."""
+    if not data or len(data) < 12:
+        return None
+    sfnt_off = 0
+    magic = data[:4]
+    if magic == b"ttcf":
+        num_fonts = struct.unpack_from(">I", data, 8)[0]
+        if face_index < 0 or face_index >= num_fonts or 12 + (face_index + 1) * 4 > len(data):
+            return None
+        sfnt_off = struct.unpack_from(">I", data, 12 + face_index * 4)[0]
+        if sfnt_off + 12 > len(data):
+            return None
+        magic = data[sfnt_off:sfnt_off + 4]
+    if magic not in _SFNT_MAGICS:
+        return None
+    num_tables = struct.unpack_from(">H", data, sfnt_off + 4)[0]
+    cmap_off = cmap_len = None
+    pos = sfnt_off + 12
+    for _ in range(num_tables):
+        if pos + 16 > len(data):
+            break
+        if data[pos:pos + 4] == b"cmap":
+            cmap_off, cmap_len = struct.unpack_from(">II", data, pos + 8)
+            break
+        pos += 16
+    if cmap_off is None or cmap_len < 4 or cmap_off + 4 > len(data):
+        return None
+    cmap_end = min(len(data), cmap_off + cmap_len)
+    cmap_buf = data[cmap_off:cmap_end]
+    _ver, num_sub = struct.unpack_from(">HH", cmap_buf, 0)
+    max_sub = (len(cmap_buf) - 4) // 8
+    num_sub = min(num_sub, max_sub)
+    best_fmt12 = None
+    best_fmt12_rank = -1
+    best_fmt4 = None
+    best_fmt4_rank = -1
+    fmt12_prios = {(3, 10): 3, (0, 4): 2, (0, 6): 1}
+    fmt4_prios = {(3, 1): 6, (0, 3): 5, (0, 4): 4, (0, 2): 3, (0, 1): 2, (0, 0): 1}
+    for idx in range(num_sub):
+        pid, eid, rel_off = struct.unpack_from(">HHI", cmap_buf, 4 + idx * 8)
+        if rel_off + 2 > len(cmap_buf):
+            continue
+        fmt = struct.unpack_from(">H", cmap_buf, rel_off)[0]
+        if fmt == 12:
+            rank = fmt12_prios.get((pid, eid), 0)
+            if rank > best_fmt12_rank and rel_off + 16 <= len(cmap_buf):
+                ng = struct.unpack_from(">I", cmap_buf, rel_off + 12)[0]
+                if ng > 0:
+                    best_fmt12 = (rel_off, ng)
+                    best_fmt12_rank = rank
+        elif fmt == 4:
+            rank = fmt4_prios.get((pid, eid), 0)
+            if rank > best_fmt4_rank and rel_off + 14 <= len(cmap_buf):
+                sc2 = struct.unpack_from(">H", cmap_buf, rel_off + 6)[0]
+                if sc2 >= 2:
+                    best_fmt4 = (rel_off, sc2 // 2)
+                    best_fmt4_rank = rank
+    cps = set()
+    if best_fmt12 is not None:
+        sub_off, ng = best_fmt12
+        base = sub_off + 16
+        ng = min(ng, (len(cmap_buf) - base) // 12)
+        for i in range(ng):
+            sc, ec, sg = struct.unpack_from(">III", cmap_buf, base + i * 12)
+            if sc <= ec <= 0x10FFFF:
+                for cp in range(sc, ec + 1):
+                    if sg + (cp - sc) != 0:
+                        cps.add(cp)
+        return cps
+    if best_fmt4 is not None:
+        sub_off, seg_count = best_fmt4
+        sc2 = seg_count * 2
+        ec_off = sub_off + 14
+        sc_off = ec_off + sc2 + 2
+        id_off = sc_off + sc2
+        ro_off = id_off + sc2
+        if ro_off + sc2 <= len(cmap_buf):
+            for i in range(seg_count):
+                ec = struct.unpack_from(">H", cmap_buf, ec_off + i * 2)[0]
+                sc = struct.unpack_from(">H", cmap_buf, sc_off + i * 2)[0]
+                if sc == 0xFFFF and ec == 0xFFFF:
+                    continue
+                delta = struct.unpack_from(">h", cmap_buf, id_off + i * 2)[0]
+                ro_pos = ro_off + i * 2
+                ro = struct.unpack_from(">H", cmap_buf, ro_pos)[0]
+                for cp in range(sc, ec + 1):
+                    if ro == 0:
+                        gid = (cp + delta) & 0xFFFF
+                    else:
+                        gpos = ro_pos + ro + (cp - sc) * 2
+                        if gpos + 2 > len(cmap_buf):
+                            gid = 0
+                        else:
+                            rg = struct.unpack_from(">H", cmap_buf, gpos)[0]
+                            gid = ((rg + delta) & 0xFFFF) if rg != 0 else 0
+                    if gid != 0:
+                        cps.add(cp)
+        return cps
+    return None
+
+
+def audit_font_bytes(label, data):
+    """Audit a font binary's format and GB2312 L1+L2 + SC punctuation coverage."""
+    if not data or len(data) < 4:
+        return {"path": label, "format": "unknown", "sc_full": False, "gb2312_missing": None, "missing_punct": []}
+    magic = data[:4]
+    if magic == b"wOF2":
+        return {"path": label, "format": "woff2", "sc_full": None, "gb2312_missing": None, "missing_punct": []}
+    fmt_map = {b"\x00\x01\x00\x00": "ttf", b"OTTO": "otf", b"ttcf": "ttc", b"true": "ttf", b"typ1": "otf"}
+    fmt = fmt_map.get(magic, "unknown")
+    cps = extract_sfnt_codepoints(data)
+    if cps is None:
+        return {"path": label, "format": fmt, "sc_full": False, "gb2312_missing": None, "missing_punct": []}
+    gb_cps = gb2312_l1_l2_codepoints()
+    gb_missing = sum(1 for cp in gb_cps if cp not in cps)
+    missing_punct = [ch for ch, cp in _SC_PUNCT_CHARS if cp not in cps]
+    return {
+        "path": label,
+        "format": fmt,
+        "sc_full": (gb_missing == 0 and not missing_punct),
+        "gb2312_missing": gb_missing,
+        "missing_punct": missing_punct,
+    }
 
 
 def _rpa_intervals_valid(pairs, limit):
@@ -102,6 +255,9 @@ def scan_zip(zip_path):
         "custom_magic_rpa": [],
         "bundled_videos": [],
         "unsupported_container_videos": [],
+        "bundled_fonts": [],
+        "image_font_files": [],
+        "image_font_registrations": [],
         "loose_rpy_rpyc_pairs": 0,
         "legacy_lf_rpyc_mismatches": 0,
         "save_directory": None,
@@ -131,6 +287,11 @@ def scan_zip(zip_path):
                 report["bundled_videos"].append(n)
                 if nl.endswith(UNSUPPORTED_CONTAINER_EXTS):
                     report["unsupported_container_videos"].append(n)
+
+            if nl.endswith(FONT_EXTS):
+                report["bundled_fonts"].append(audit_font_bytes(n, zf.read(n)))
+            elif nl.endswith(IMAGE_FONT_EXTS):
+                report["image_font_files"].append(n)
 
             # Detect disguised custom-magic RPA archives (.blend / .dll under game/)
             if nl.endswith((".blend", ".dll")) and zf.getinfo(n).file_size > 1024 * 1024:
@@ -199,7 +360,12 @@ def scan_zip(zip_path):
                             report["bundled_videos"].append(label)
                             if kl.endswith(UNSUPPORTED_CONTAINER_EXTS):
                                 report["unsupported_container_videos"].append(label)
-                        if not kl.endswith((".rpy", ".rpyc", ".py")) or kl.startswith("tl/"):
+                        if kl.endswith(IMAGE_FONT_EXTS):
+                            report["image_font_files"].append("%s:%s" % (n, k))
+                            continue
+                        is_font = kl.endswith(FONT_EXTS)
+                        is_script = kl.endswith((".rpy", ".rpyc", ".py")) and not kl.startswith("tl/")
+                        if not is_font and not is_script:
                             continue
                         chunks = []
                         for t in v:
@@ -213,12 +379,18 @@ def scan_zip(zip_path):
                             f.seek(off)
                             chunks.append(f.read(dlen))
                         raw = b"".join(chunks)
+                        if is_font:
+                            report["bundled_fonts"].append(audit_font_bytes("%s:%s" % (n, k), raw))
+                            continue
                         is_rpyc = kl.endswith(".rpyc")
                         blob = _extract_rpyc_slot1(raw) if is_rpyc else raw
                         _scan_script_blob(report, "%s:%s" % (n, k), blob, is_rpyc)
 
     report["bundled_videos"] = sorted(report["bundled_videos"])
     report["unsupported_container_videos"] = sorted(report["unsupported_container_videos"])
+    report["bundled_fonts"] = sorted(report["bundled_fonts"], key=lambda x: x["path"])
+    report["image_font_files"] = sorted(set(report["image_font_files"]))
+    report["image_font_registrations"] = sorted(set(report["image_font_registrations"]))
     report["keymap_remove_files"] = sorted(set(report["keymap_remove_files"]))
     report["threading_timer_files"] = sorted(set(report["threading_timer_files"]))
     report["invoke_in_thread_files"] = sorted(set(report["invoke_in_thread_files"]))
@@ -237,6 +409,8 @@ def _scan_script_blob(report, label, blob, is_rpyc):
         report["invoke_in_thread_files"].append(label)
     if RE_MOVIE_CALL.search(blob):
         report["movie_call_files"].append(label)
+    if RE_IMAGE_FONT_REG.search(blob):
+        report["image_font_registrations"].append(label)
     if "options.rpy" in label.lower() and report["save_directory"] is None:
         sd = _extract_save_dir_from_bytes(blob, is_rpyc)
         if sd is not None:
@@ -276,6 +450,12 @@ def main(argv):
                 flags.append("videos=%d" % len(r["bundled_videos"]))
             if r["unsupported_container_videos"]:
                 flags.append("unsupported_videos=%d" % len(r["unsupported_container_videos"]))
+            if r["bundled_fonts"]:
+                sc_full = sum(1 for x in r["bundled_fonts"] if x["sc_full"] is True)
+                sc_non = sum(1 for x in r["bundled_fonts"] if x["sc_full"] is False)
+                flags.append("fonts=%d(sc_full=%d,non_sc=%d)" % (len(r["bundled_fonts"]), sc_full, sc_non))
+            if r["image_font_files"] or r["image_font_registrations"]:
+                flags.append("image_fonts=%d/%d" % (len(r["image_font_files"]), len(r["image_font_registrations"])))
             if r["legacy_lf_rpyc_mismatches"]:
                 flags.append("legacy_rpyc=%d/%d" % (r["legacy_lf_rpyc_mismatches"], r["loose_rpy_rpyc_pairs"]))
             if r["keymap_remove_files"]:
