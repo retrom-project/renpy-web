@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -43,37 +43,72 @@ function resolveCacheDir() {
 const cacheDir = resolveCacheDir();
 await mkdir(cacheDir, { recursive: true });
 
+const home = homedir();
+const localCacheFallbacks = {
+  'NotoSansSC-Regular.otf': [
+    join(home, '.cache/kirikiroid2-runtime/NotoSansSC-Regular.otf'),
+    join(home, '.cache/onsyuri-runtime/cjk-font.otf'),
+  ],
+  'NotoSansSC-Regular.LICENSE.txt': [
+    join(home, '.cache/kirikiroid2-runtime/NotoSansSC-Regular.LICENSE.txt'),
+    join(home, '.cache/onsyuri-runtime/FONT-OFL.txt'),
+  ],
+};
+
+async function verifyLocalFile(filePath, pin) {
+  if (!existsSync(filePath)) return false;
+  const info = await stat(filePath);
+  if (!info.isFile() || info.size !== pin.sizeBytes) return false;
+  const digest = sha256(await readFile(filePath));
+  return digest === pin.sha256;
+}
+
 async function ensureUpstreamFile(name, pin) {
   const target = join(cacheDir, name);
-  if (existsSync(target)) {
-    const info = await stat(target);
-    if (info.size === pin.sizeBytes) {
-      const digest = sha256(await readFile(target));
-      if (digest === pin.sha256) return target;
-    }
+  if (await verifyLocalFile(target, pin)) {
+    return target;
   }
   const tmp = `${target}.download-${process.pid}`;
-  const response = await fetch(pin.url, { headers: { 'User-Agent': 'retrom-renpy-web-builder' } });
-  if (!response.ok) {
-    throw new Error(`Failed to fetch ${pin.url}: HTTP ${response.status}`);
+  try {
+    for (const fallback of localCacheFallbacks[name] ?? []) {
+      if (await verifyLocalFile(fallback, pin)) {
+        await copyFile(fallback, tmp);
+        await rename(tmp, target);
+        return target;
+      }
+    }
+    const response = await fetch(pin.url, { headers: { 'User-Agent': 'retrom-renpy-web-builder' } });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch ${pin.url}: HTTP ${response.status}`);
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length !== pin.sizeBytes) {
+      throw new Error(`Size mismatch for ${name}: expected ${pin.sizeBytes}, got ${bytes.length}`);
+    }
+    const digest = sha256(bytes);
+    if (digest !== pin.sha256) {
+      throw new Error(`SHA-256 mismatch for ${name}: expected ${pin.sha256}, got ${digest}`);
+    }
+    await writeFile(tmp, bytes);
+    await rename(tmp, target);
+    return target;
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length !== pin.sizeBytes) {
-    throw new Error(`Size mismatch for ${name}: expected ${pin.sizeBytes}, got ${bytes.length}`);
-  }
-  const digest = sha256(bytes);
-  if (digest !== pin.sha256) {
-    throw new Error(`SHA-256 mismatch for ${name}: expected ${pin.sha256}, got ${digest}`);
-  }
-  await writeFile(tmp, bytes);
-  await copyFile(tmp, target);
-  await rm(tmp, { force: true });
-  return target;
 }
 
 const upstreamPaths = {};
 for (const [name, pin] of Object.entries(pins)) {
   upstreamPaths[name] = await ensureUpstreamFile(name, pin);
+}
+
+const repoLicenseText = (await readFile(join(root, 'LICENSE'), 'utf8')).replace(/\r\n/g, '\n');
+const fontOflText = (await readFile(upstreamPaths['NotoSansSC-Regular.LICENSE.txt'], 'utf8'))
+  .replace(/\r\n/g, '\n')
+  .trim();
+if (!repoLicenseText.includes(fontOflText)) {
+  throw new Error('LICENSE must include the verified SIL OFL 1.1 text for NotoSansSC-Regular.otf');
 }
 
 const work = await mkdtemp(join(tmpdir(), 'renpy-web-build-'));
@@ -91,11 +126,13 @@ web8_zip = sys.argv[4]
 sdk8_tbz = sys.argv[5]
 web7_zip = sys.argv[6]
 sdk7_tbz = sys.argv[7]
+cjk_font_otf = sys.argv[8]
 
 sys.path.insert(0, scripts_dir)
 from engine_patches import apply_engine_patches
 
 main_py = open(main_py_path, "rb").read()
+cjk_font_bytes = open(cjk_font_otf, "rb").read()
 
 def extract_web(zip_path, dest_dir, keep_names):
     with zipfile.ZipFile(zip_path, "r") as z:
@@ -111,6 +148,8 @@ def build_deterministic_engine_zip(sdk_tbz, out_zip, is_renpy8):
     entries = {}
     entries["main.py"] = main_py
     entries["game/.retrom_keep"] = b""
+    if not is_renpy8:
+        entries["renpy/common/_NotoSansSC-Regular.otf"] = cjk_font_bytes
     with tarfile.open(sdk_tbz, "r:bz2") as tf:
         for m in tf:
             if not m.isfile():
@@ -147,6 +186,7 @@ build_deterministic_engine_zip(sdk7_tbz, os.path.join(out_dir, "renpy7", "engine
     upstreamPaths['renpy-8.6.2-sdk.tar.bz2'],
     upstreamPaths['renpy-7.8.7-web.zip'],
     upstreamPaths['renpy-7.8.7-sdk.tar.bz2'],
+    upstreamPaths['NotoSansSC-Regular.otf'],
   ], { maxBuffer: 16 * 1024 * 1024 });
 
   await copyFile(join(root, 'LICENSE'), join(outputDir, 'LICENSE'));

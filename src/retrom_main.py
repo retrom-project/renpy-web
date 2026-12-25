@@ -4,6 +4,8 @@ from __future__ import print_function, division, absolute_import
 import sys
 import os
 import io
+import re
+import struct
 import json
 import errno
 import atexit
@@ -12,6 +14,13 @@ import unicodedata
 
 IS_PY3 = sys.version_info[0] >= 3
 _monotonic = getattr(time, "monotonic", time.time)
+
+try:
+    _TEXT_TYPE = unicode
+    _STR_TYPES = (basestring,)
+except NameError:
+    _TEXT_TYPE = str
+    _STR_TYPES = (str,)
 
 try:
     import emscripten
@@ -608,6 +617,9 @@ def _install_loader_hooks():
         try:
             return orig_transfn(name)
         except Exception:
+            font_path = _lookup_memfs_font(name)
+            if font_path is not None:
+                return font_path
             rel = _resolve_game_rel(name)
             if rel is not None:
                 pl = rel.lower()
@@ -703,6 +715,16 @@ def _install_loader_hooks():
     orig_load_fs = loader.load_from_filesystem
 
     def _retrom_load_fs(name):
+        font_path = _lookup_memfs_font(name)
+        if font_path is not None:
+            open_fn = getattr(loader, "open_file", None)
+            if open_fn is not None:
+                try:
+                    return open_fn(font_path, "rb")
+                except Exception:
+                    pass
+            with open(font_path, "rb") as ff:
+                return _make_stream(ff.read(), name=name)
         if not renpy.config.force_archives:
             rv = orig_load_fs(name)
             if rv is not None:
@@ -1238,6 +1260,1261 @@ def _install_loader_hooks():
             raise error
 
         rpy_py.py_compile = _py_compile
+
+    # Optional Retrom TextHook + CJK font priority (zero overhead when absent)
+    _init_texthook()
+
+
+_TEXTHOOK_MEMFS_PATH = "/_retrom_texthook.json"
+_TEXTHOOK_MAX_DYNAMIC_OUTPUTS = 65536
+_CJK_FONT_CANDIDATES = (
+    "/_retrom_cjk_font.ttf",
+    "/_retrom_cjk_font.otf",
+    "/_retrom_cjk_font.ttc",
+    "/game/fonts/_retrom_cjk.ttf",
+    "/game/fonts/_retrom_cjk.otf",
+    "/renpy/common/_NotoSansSC-Regular.otf",
+    "/renpy/common/_WenQuanYiMicroHei.woff2",
+    "/renpy/common/_WenQuanYiMicroHei.ttf",
+)
+
+# Representative Simplified-Chinese-only GB2312 L1 + L2 characters + VN punctuation
+# missing from Latin fonts, Japanese-only fonts, Traditional-only fonts, and Ren'Py 7
+# SDK's subsetted SourceHanSansLite.ttf (missing U+9CB7, U+00B7, U+266A).
+# L1 SC: 这为说们爱语体国龙风鱼烧
+# L2 SC: 鲷鳄鳞鲤鹭鹤
+# Punct: · (U+00B7), ♪ (U+266A)
+_SC_PROBE_CODEPOINTS = (
+    0x8FD9, 0x4E3A, 0x8BF4, 0x4EEC, 0x7231, 0x8BED,
+    0x4F53, 0x56FD, 0x9F99, 0x98CE, 0x9C7C, 0x70E7,
+    0x9CB7, 0x9CC4, 0x9CDE, 0x9CA4, 0x9E6D, 0x9E64,
+    0x00B7, 0x266A,
+)
+_SFNT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
+_SFNT_MAX_CMAP_BYTES = 16 * 1024 * 1024
+
+_EDGE_WS_RE = re.compile(u"^([\\s\\u3000]*)(.*?)([\\s\\u3000]*)$", re.S | re.U)
+_OUTER_TAG_RE = re.compile(u"^(\\{[^{}]+\\})([^{}]+)(\\{/[^{}]+\\})$", re.S | re.U)
+
+_active_texthook = [None]
+_texthook_originals = {}
+_cjk_font_loader_name = [None]
+_cjk_font_abs_path = [None]
+_retrom_memfs_font_paths = {}
+_font_sc_support_cache = {}
+
+
+def _unwrap_func(fn):
+    return getattr(fn, "__func__", fn)
+
+
+def _text_changed(a, b):
+    if a is b:
+        return False
+    if type(a) is not type(b):
+        return True
+    return a != b
+
+
+def _to_text(value):
+    if isinstance(value, _TEXT_TYPE):
+        return value
+    if not IS_PY3 and isinstance(value, str):
+        try:
+            return value.decode("utf-8")
+        except Exception:
+            return value.decode("utf-8", "replace")
+    return None
+
+
+def _unescape_renpy_escapes(s):
+    if u"\\" not in s:
+        return s
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == u"\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == u"n":
+                out.append(u"\n")
+                i += 2
+                continue
+            if nxt == u"t":
+                out.append(u"\t")
+                i += 2
+                continue
+            if nxt == u'"':
+                out.append(u'"')
+                i += 2
+                continue
+            if nxt == u"'":
+                out.append(u"'")
+                i += 2
+                continue
+            if nxt == u"\\":
+                out.append(u"\\")
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return u"".join(out)
+
+
+def _ingest_text_map(raw_map, outputs, allow_unescape=False):
+    result = {}
+    if not isinstance(raw_map, dict):
+        return result
+    for rk, rv in raw_map.items():
+        k = _to_text(rk)
+        v = _to_text(rv)
+        if not k or not v or v == k:
+            continue
+        result[k] = v
+        outputs.add(v)
+        if u"\r" in k or u"\r" in v:
+            k_lf = k.replace(u"\r\n", u"\n").replace(u"\r", u"\n")
+            v_lf = v.replace(u"\r\n", u"\n").replace(u"\r", u"\n")
+            if k_lf and v_lf and k_lf != v_lf and k_lf not in result:
+                result[k_lf] = v_lf
+                outputs.add(v_lf)
+        if allow_unescape and u"\\" in k:
+            k_un = _unescape_renpy_escapes(k)
+            v_un = _unescape_renpy_escapes(v)
+            if k_un and v_un and k_un != k and k_un != v_un and k_un not in result:
+                result[k_un] = v_un
+                outputs.add(v_un)
+    return result
+
+
+class _RetromTextHook(object):
+    def __init__(self, font_priority=False, speakers=None, by_id=None, by_text=None):
+        self.font_priority = bool(font_priority)
+        self.translated_outputs = set()
+        self._dynamic_outputs_count = 0
+        self.speakers = _ingest_text_map(speakers or {}, self.translated_outputs, allow_unescape=False)
+        self.by_id = _ingest_text_map(by_id or {}, self.translated_outputs, allow_unescape=False)
+        self.by_text = _ingest_text_map(by_text or {}, self.translated_outputs, allow_unescape=True)
+        self.has_text_rules = bool(self.speakers or self.by_id or self.by_text)
+
+    def note_output(self, value):
+        u = _to_text(value)
+        if u and u not in self.translated_outputs:
+            if self._dynamic_outputs_count < _TEXTHOOK_MAX_DYNAMIC_OUTPUTS:
+                self.translated_outputs.add(u)
+                self._dynamic_outputs_count += 1
+
+    def _lookup_by_id(self, entry_id, filename=None):
+        if not self.by_id or not entry_id:
+            return None
+        eid = _to_text(entry_id)
+        if not eid:
+            return None
+        if filename:
+            fn = _to_text(filename)
+            if fn:
+                fn = fn.replace(u"\\", u"/").lstrip(u"/")
+                mapped = self.by_id.get(fn + u"\x00" + eid)
+                if mapped is not None:
+                    return mapped
+                if fn.startswith(u"game/"):
+                    mapped = self.by_id.get(fn[5:] + u"\x00" + eid)
+                    if mapped is not None:
+                        return mapped
+                else:
+                    mapped = self.by_id.get(u"game/" + fn + u"\x00" + eid)
+                    if mapped is not None:
+                        return mapped
+        return self.by_id.get(eid)
+
+    def _lookup_bracket_speaker(self, core):
+        if len(core) <= 2 or core[0] != u"\u3010" or core[-1] != u"\u3011":
+            return None
+        inner = core[1:-1]
+        if not inner or u"\u3010" in inner or u"\u3011" in inner:
+            return None
+        im = _EDGE_WS_RE.match(inner)
+        ipre, icore, ipost = im.groups() if im else (u"", inner, u"")
+        if not icore:
+            return None
+        if inner in self.translated_outputs or icore in self.translated_outputs:
+            return core
+        mapped = self.speakers.get(inner)
+        if mapped is None:
+            mapped = self.by_text.get(inner)
+        if mapped is None and icore != inner:
+            sub = self.speakers.get(icore)
+            if sub is None:
+                sub = self.by_text.get(icore)
+            if sub is not None:
+                mapped = ipre + sub + ipost
+        if mapped is not None:
+            return u"\u3010" + mapped + u"\u3011"
+        return None
+
+    def resolve_text(self, text, entry_id=None, filename=None):
+        if not self.has_text_rules or not text or not isinstance(text, _STR_TYPES):
+            return text
+        u = _to_text(text)
+        if not u:
+            return text
+        if u in self.translated_outputs:
+            return text
+
+        if entry_id is not None:
+            mapped_id = self._lookup_by_id(entry_id, filename=filename)
+            if mapped_id is not None:
+                return mapped_id
+
+        mapped = self.by_text.get(u)
+        if mapped is not None:
+            return mapped
+
+        if u"\r" in u:
+            u_lf = u.replace(u"\r\n", u"\n").replace(u"\r", u"\n")
+            if u_lf in self.translated_outputs:
+                return text
+            mapped = self.by_text.get(u_lf)
+            if mapped is not None:
+                return mapped
+
+        m = _EDGE_WS_RE.match(u)
+        if m is None:
+            return text
+        pre, core, post = m.groups()
+        if not core:
+            return text
+        if core != u:
+            if core in self.translated_outputs:
+                return text
+            mapped = self.by_text.get(core)
+            if mapped is None and u"\r" in core:
+                mapped = self.by_text.get(core.replace(u"\r\n", u"\n").replace(u"\r", u"\n"))
+            if mapped is not None:
+                out = pre + mapped + post
+                self.note_output(out)
+                return out
+
+        bracketed = self._lookup_bracket_speaker(core)
+        if bracketed is not None:
+            if bracketed == core:
+                return text
+            out = pre + bracketed + post
+            self.note_output(out)
+            return out
+
+        return text
+
+    def resolve_speaker(self, name):
+        if not self.has_text_rules or not name or not isinstance(name, _STR_TYPES):
+            return name
+        u = _to_text(name)
+        if not u:
+            return name
+        if u in self.translated_outputs:
+            return name
+
+        mapped = self.speakers.get(u)
+        if mapped is None:
+            mapped = self.by_text.get(u)
+        if mapped is not None:
+            return mapped
+
+        m = _EDGE_WS_RE.match(u)
+        if m is None:
+            return name
+        pre, core, post = m.groups()
+        if not core:
+            return name
+        if core != u:
+            if core in self.translated_outputs:
+                return name
+            mapped = self.speakers.get(core)
+            if mapped is None:
+                mapped = self.by_text.get(core)
+            if mapped is not None:
+                out = pre + mapped + post
+                self.note_output(out)
+                return out
+
+        bracketed = self._lookup_bracket_speaker(core)
+        if bracketed is not None:
+            if bracketed == core:
+                return name
+            out = pre + bracketed + post
+            self.note_output(out)
+            return out
+
+        tm = _OUTER_TAG_RE.match(core)
+        if tm is not None:
+            open_tag, inner, close_tag = tm.groups()
+            mapped_inner = self.resolve_speaker(inner)
+            if mapped_inner != inner:
+                out = pre + open_tag + mapped_inner + close_tag + post
+                self.note_output(out)
+                return out
+
+        return name
+
+
+def _read_texthook_raw(memfs_path=_TEXTHOOK_MEMFS_PATH):
+    if emscripten is not None:
+        try:
+            raw = _js_str(
+                "(typeof window.__retromGetTextHookJson === 'function') "
+                "? String(window.__retromGetTextHookJson() || '') : ''"
+            )
+            if raw:
+                return raw
+        except Exception:
+            pass
+    if memfs_path and os.path.isfile(memfs_path):
+        try:
+            with open(memfs_path, "rb") as f:
+                data = f.read()
+            if data:
+                return data.decode("utf-8-sig")
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_texthook_json(raw):
+    if not raw:
+        return None
+    if IS_PY3 and isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8-sig")
+        except Exception:
+            return None
+    elif not IS_PY3 and isinstance(raw, str):
+        try:
+            raw = raw.decode("utf-8-sig")
+        except Exception:
+            return None
+    if isinstance(raw, _STR_TYPES):
+        raw_stripped = raw.lstrip(u"\ufeff").strip()
+        if not raw_stripped or raw_stripped == u"null":
+            return None
+    else:
+        return None
+    try:
+        data = json.loads(raw_stripped)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != 1:
+        return None
+    hook = _RetromTextHook(
+        font_priority=bool(data.get("fontPriority", False)),
+        speakers=data.get("speakers"),
+        by_id=data.get("byId"),
+        by_text=data.get("byText"),
+    )
+    if not hook.has_text_rules and not hook.font_priority:
+        return None
+    return hook
+
+
+def _lookup_memfs_font(name):
+    if not _retrom_memfs_font_paths:
+        return None
+    s = name.decode("utf-8", "replace") if (IS_PY3 and isinstance(name, bytes)) else name
+    if not isinstance(s, _STR_TYPES) or not s:
+        return None
+    clean = s.replace("\\", "/").lstrip("/")
+    low = unicodedata.normalize("NFC", _to_text(clean).lower())
+    p = _retrom_memfs_font_paths.get(low)
+    if p and os.path.isfile(p):
+        return p
+    return None
+
+
+def _register_cjk_font_candidate(candidate):
+    if not candidate or not isinstance(candidate, _STR_TYPES):
+        return None, None
+    cand = _to_text(candidate)
+    if not cand:
+        return None, None
+    cand = cand.strip().replace(u"\\", u"/")
+    if not cand:
+        return None, None
+    probe_paths = []
+    if cand.startswith(u"/"):
+        probe_paths.append(cand)
+    else:
+        probe_paths.extend([
+            u"/" + cand,
+            u"/game/" + cand,
+            u"/game/fonts/" + cand,
+            u"/renpy/common/" + cand,
+        ])
+    abs_path = None
+    for p in probe_paths:
+        if os.path.isfile(p):
+            abs_path = p
+            break
+    if abs_path is None:
+        return None, None
+    if abs_path.startswith(u"/renpy/common/"):
+        loader_name = abs_path[len(u"/renpy/common/"):]
+    elif abs_path.startswith(u"/game/"):
+        loader_name = abs_path[len(u"/game/"):]
+    else:
+        loader_name = os.path.basename(abs_path)
+    if not loader_name:
+        return None, None
+    aliases = [
+        loader_name,
+        abs_path.lstrip(u"/"),
+    ]
+    if not loader_name.lower().startswith(u"fonts/"):
+        aliases.append(u"fonts/" + loader_name)
+    for alias in aliases:
+        key = unicodedata.normalize("NFC", _to_text(alias).lower())
+        _retrom_memfs_font_paths[key] = abs_path
+    return loader_name, abs_path
+
+
+def _resolve_cjk_font(candidates=None):
+    cur_loader = _cjk_font_loader_name[0]
+    cur_abs = _cjk_font_abs_path[0]
+    if cur_loader and cur_abs and os.path.isfile(cur_abs):
+        return cur_loader, cur_abs
+
+    probe = []
+    if candidates is None:
+        if emscripten is not None:
+            try:
+                host_path = _js_str(
+                    "(typeof window.__retromGetCjkFontPath === 'function') "
+                    "? String(window.__retromGetCjkFontPath() || '') : ''"
+                )
+                if host_path:
+                    probe.append(host_path)
+            except Exception:
+                pass
+        probe.extend(_CJK_FONT_CANDIDATES)
+    else:
+        probe.extend(candidates)
+
+    for cand in probe:
+        loader_name, abs_path = _register_cjk_font_candidate(cand)
+        if loader_name is not None:
+            _cjk_font_loader_name[0] = loader_name
+            _cjk_font_abs_path[0] = abs_path
+            return loader_name, abs_path
+    return None, None
+
+
+def _current_say_id_and_file():
+    try:
+        import renpy
+        ctx = renpy.game.context()
+        tlid = getattr(ctx, "translate_identifier", None)
+        if not tlid:
+            return None, None
+        cur = getattr(ctx, "current", None)
+        script = getattr(renpy.game, "script", None)
+        if cur is None or script is None:
+            return None, None
+        node = script.lookup(cur)
+        if node is None or type(node).__name__ != "Say":
+            return None, None
+        return tlid, getattr(node, "filename", None)
+    except Exception:
+        return None, None
+
+
+def _retrom_say_menu_text_filter(text):
+    orig = _texthook_originals.get("say_menu_text_filter")
+    h = _active_texthook[0]
+    if h is None or not h.has_text_rules or not isinstance(text, _STR_TYPES) or not text:
+        return orig(text) if orig is not None else text
+    tlid, fn = _current_say_id_and_file() if h.by_id else (None, None)
+    translated = h.resolve_text(text, entry_id=tlid, filename=fn)
+    if _text_changed(translated, text):
+        if orig is not None:
+            out = orig(translated)
+            h.note_output(out)
+            return out
+        return translated
+    if orig is not None:
+        filtered = orig(text)
+        if isinstance(filtered, _STR_TYPES) and filtered:
+            return h.resolve_text(filtered, entry_id=tlid, filename=fn)
+        return filtered
+    return text
+
+
+def _retrom_replace_text(text):
+    orig = _texthook_originals.get("replace_text")
+    h = _active_texthook[0]
+    if h is None or not h.has_text_rules or not isinstance(text, _STR_TYPES) or not text:
+        return orig(text) if orig is not None else text
+    u = _to_text(text)
+    if u is not None and u in h.translated_outputs:
+        if orig is not None:
+            out = orig(text)
+            h.note_output(out)
+            return out
+        return text
+    translated = h.resolve_text(text)
+    if _text_changed(translated, text):
+        if orig is not None:
+            out = orig(translated)
+            h.note_output(out)
+            return out
+        return translated
+    if orig is not None:
+        filtered = orig(text)
+        if isinstance(filtered, _STR_TYPES) and filtered:
+            return h.resolve_text(filtered)
+        return filtered
+    return text
+
+
+def _retrom_adv_prefix_suffix(self, thing, prefix, body, suffix):
+    orig = _texthook_originals["adv_prefix_suffix"]
+    h = _active_texthook[0]
+    if h is None or not h.has_text_rules:
+        return orig(self, thing, prefix, body, suffix)
+    if thing == "who":
+        orig_body = body
+        if isinstance(body, _STR_TYPES) and body:
+            body = h.resolve_speaker(body)
+        out = orig(self, thing, prefix, body, suffix)
+        if isinstance(out, _STR_TYPES) and out:
+            if _text_changed(body, orig_body):
+                h.note_output(out)
+            else:
+                out = h.resolve_speaker(out)
+        return out
+    if thing == "what":
+        orig_body = body
+        was_translated = False
+        tlid, fn = _current_say_id_and_file() if h.by_id else (None, None)
+        if isinstance(body, _STR_TYPES) and body:
+            u_body = _to_text(body)
+            if u_body is not None and u_body in h.translated_outputs:
+                was_translated = True
+            else:
+                body = h.resolve_text(body, entry_id=tlid, filename=fn)
+                if _text_changed(body, orig_body):
+                    was_translated = True
+        out = orig(self, thing, prefix, body, suffix)
+        if isinstance(out, _STR_TYPES) and out:
+            if was_translated:
+                h.note_output(out)
+            else:
+                out = h.resolve_text(out, entry_id=tlid, filename=fn)
+        return out
+    return orig(self, thing, prefix, body, suffix)
+
+
+def _retrom_adv_call(self, *args, **kwargs):
+    orig = _texthook_originals["adv_call"]
+    h = _active_texthook[0]
+    if h is not None and h.has_text_rules:
+        tlid, fn = _current_say_id_and_file() if h.by_id else (None, None)
+        if args:
+            what = args[0]
+            if isinstance(what, _STR_TYPES) and what:
+                new_what = h.resolve_text(what, entry_id=tlid, filename=fn)
+                if _text_changed(new_what, what):
+                    args = (new_what,) + args[1:]
+        elif "what" in kwargs:
+            what = kwargs["what"]
+            if isinstance(what, _STR_TYPES) and what:
+                new_what = h.resolve_text(what, entry_id=tlid, filename=fn)
+                if _text_changed(new_what, what):
+                    kwargs = dict(kwargs)
+                    kwargs["what"] = new_what
+    return orig(self, *args, **kwargs)
+
+
+def _retrom_adv_str(self):
+    orig = _texthook_originals["adv_str"]
+    rv = orig(self)
+    h = _active_texthook[0]
+    if h is None or not h.has_text_rules or not rv:
+        return rv
+    if IS_PY3:
+        if isinstance(rv, str):
+            return h.resolve_speaker(rv)
+        return rv
+    if isinstance(rv, str):
+        u = _to_text(rv)
+        if u:
+            res = h.resolve_speaker(u)
+            if _text_changed(res, u):
+                return res.encode("utf-8")
+    return rv
+
+
+def _retrom_display_say(*args, **kwargs):
+    orig = _texthook_originals["display_say"]
+    h = _active_texthook[0]
+    if h is not None and h.has_text_rules:
+        args_list = list(args)
+        kwargs_copied = False
+        if len(args_list) >= 1 and isinstance(args_list[0], _STR_TYPES) and args_list[0]:
+            args_list[0] = h.resolve_speaker(args_list[0])
+        elif "who" in kwargs and isinstance(kwargs["who"], _STR_TYPES) and kwargs["who"]:
+            new_who = h.resolve_speaker(kwargs["who"])
+            if _text_changed(new_who, kwargs["who"]):
+                kwargs = dict(kwargs)
+                kwargs_copied = True
+                kwargs["who"] = new_who
+
+        new_what_val = None
+        if len(args_list) >= 2 and isinstance(args_list[1], _STR_TYPES) and args_list[1]:
+            old_what = args_list[1]
+            resolved_what = h.resolve_text(old_what)
+            if _text_changed(resolved_what, old_what):
+                args_list[1] = resolved_what
+                new_what_val = resolved_what
+        elif "what" in kwargs and isinstance(kwargs["what"], _STR_TYPES) and kwargs["what"]:
+            old_what = kwargs["what"]
+            resolved_what = h.resolve_text(old_what)
+            if _text_changed(resolved_what, old_what):
+                if not kwargs_copied:
+                    kwargs = dict(kwargs)
+                    kwargs_copied = True
+                kwargs["what"] = resolved_what
+                new_what_val = resolved_what
+
+        if new_what_val is not None and kwargs.get("dtt") is not None:
+            try:
+                import renpy.character as rpy_char
+                if not kwargs_copied:
+                    kwargs = dict(kwargs)
+                kwargs["dtt"] = rpy_char.DialogueTextTags(new_what_val)
+            except Exception:
+                pass
+        args = tuple(args_list)
+    return orig(*args, **kwargs)
+
+
+def _retrom_display_menu(*args, **kwargs):
+    orig = _texthook_originals["display_menu"]
+    h = _active_texthook[0]
+    if h is not None and h.has_text_rules:
+        has_pos = len(args) >= 1
+        items = args[0] if has_pos else kwargs.get("items")
+        if items is not None:
+            try:
+                new_items = []
+                changed = False
+                for item in items:
+                    if (
+                        isinstance(item, (tuple, list))
+                        and len(item) >= 2
+                        and isinstance(item[0], _STR_TYPES)
+                        and item[0]
+                    ):
+                        new_label = h.resolve_text(item[0])
+                        if _text_changed(new_label, item[0]):
+                            changed = True
+                            if isinstance(item, tuple):
+                                item = (new_label,) + item[1:]
+                            else:
+                                item = [new_label] + item[1:]
+                    new_items.append(item)
+                if changed:
+                    if has_pos:
+                        args = (new_items,) + args[1:]
+                    else:
+                        kwargs = dict(kwargs)
+                        kwargs["items"] = new_items
+            except Exception:
+                pass
+    return orig(*args, **kwargs)
+
+
+def _cmap_fmt12_has_cp(cmap_buf, sub_off, num_groups, cp):
+    base = sub_off + 16
+    avail = (len(cmap_buf) - base) // 12
+    if num_groups > avail:
+        num_groups = avail
+    if num_groups <= 0:
+        return False
+    lo = 0
+    hi = num_groups - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        start_c, end_c, start_g = struct.unpack_from(">III", cmap_buf, base + mid * 12)
+        if cp < start_c:
+            hi = mid - 1
+        elif cp > end_c:
+            lo = mid + 1
+        else:
+            return (start_g + (cp - start_c)) != 0
+    return False
+
+
+def _cmap_fmt4_has_cp(cmap_buf, sub_off, seg_count, cp):
+    if cp < 0 or cp > 0xFFFF or seg_count <= 0:
+        return False
+    seg_count_x2 = seg_count * 2
+    end_codes_off = sub_off + 14
+    start_codes_off = end_codes_off + seg_count_x2 + 2
+    id_delta_off = start_codes_off + seg_count_x2
+    id_range_off = id_delta_off + seg_count_x2
+    if id_range_off + seg_count_x2 > len(cmap_buf):
+        return False
+    lo = 0
+    hi = seg_count - 1
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        ec = struct.unpack_from(">H", cmap_buf, end_codes_off + mid * 2)[0]
+        if cp > ec:
+            lo = mid + 1
+        else:
+            hi = mid
+    i = lo
+    ec = struct.unpack_from(">H", cmap_buf, end_codes_off + i * 2)[0]
+    if cp > ec:
+        return False
+    sc = struct.unpack_from(">H", cmap_buf, start_codes_off + i * 2)[0]
+    if cp < sc or (sc == 0xFFFF and ec == 0xFFFF):
+        return False
+    delta = struct.unpack_from(">h", cmap_buf, id_delta_off + i * 2)[0]
+    ro_pos = id_range_off + i * 2
+    ro = struct.unpack_from(">H", cmap_buf, ro_pos)[0]
+    if ro == 0:
+        gid = (cp + delta) & 0xFFFF
+    else:
+        glyph_pos = ro_pos + ro + (cp - sc) * 2
+        if glyph_pos + 2 > len(cmap_buf):
+            return False
+        raw_gid = struct.unpack_from(">H", cmap_buf, glyph_pos)[0]
+        gid = ((raw_gid + delta) & 0xFFFF) if raw_gid != 0 else 0
+    return gid != 0
+
+
+def _cmap_table_supports_codepoints(cmap_buf, codepoints):
+    if isinstance(cmap_buf, bytearray):
+        cmap_buf = bytes(cmap_buf)
+    cmap_len = len(cmap_buf)
+    if cmap_len < 4:
+        return False
+    _ver, num_sub = struct.unpack_from(">HH", cmap_buf, 0)
+    max_sub = (cmap_len - 4) // 8
+    if num_sub > max_sub:
+        num_sub = max_sub
+    best_fmt12 = None
+    best_fmt12_rank = -1
+    best_fmt4 = None
+    best_fmt4_rank = -1
+    fmt12_prios = {(3, 10): 3, (0, 4): 2, (0, 6): 1}
+    fmt4_prios = {(3, 1): 6, (0, 3): 5, (0, 4): 4, (0, 2): 3, (0, 1): 2, (0, 0): 1}
+    for idx in range(num_sub):
+        pid, eid, rel_off = struct.unpack_from(">HHI", cmap_buf, 4 + idx * 8)
+        if rel_off + 2 > cmap_len:
+            continue
+        fmt = struct.unpack_from(">H", cmap_buf, rel_off)[0]
+        if fmt == 12:
+            rank = fmt12_prios.get((pid, eid), 0)
+            if rank > best_fmt12_rank and rel_off + 16 <= cmap_len:
+                num_groups = struct.unpack_from(">I", cmap_buf, rel_off + 12)[0]
+                if num_groups > 0:
+                    best_fmt12 = (rel_off, num_groups)
+                    best_fmt12_rank = rank
+        elif fmt == 4:
+            rank = fmt4_prios.get((pid, eid), 0)
+            if rank > best_fmt4_rank and rel_off + 14 <= cmap_len:
+                seg_count_x2 = struct.unpack_from(">H", cmap_buf, rel_off + 6)[0]
+                seg_count = seg_count_x2 // 2
+                if seg_count > 0:
+                    best_fmt4 = (rel_off, seg_count)
+                    best_fmt4_rank = rank
+    if best_fmt12 is not None:
+        sub_off, num_groups = best_fmt12
+        for cp in codepoints:
+            if not _cmap_fmt12_has_cp(cmap_buf, sub_off, num_groups, cp):
+                return False
+        return True
+    if best_fmt4 is not None:
+        sub_off, seg_count = best_fmt4
+        for cp in codepoints:
+            if not _cmap_fmt4_has_cp(cmap_buf, sub_off, seg_count, cp):
+                return False
+        return True
+    return False
+
+
+def _sfnt_stream_supports_codepoints(stream, codepoints=_SC_PROBE_CODEPOINTS, face_index=0):
+    try:
+        stream.seek(0)
+        hdr = stream.read(12)
+        if isinstance(hdr, bytearray):
+            hdr = bytes(hdr)
+        if not hdr or len(hdr) < 12:
+            return False
+        magic = hdr[:4]
+        if magic == b"ttcf":
+            num_fonts = struct.unpack_from(">I", hdr, 8)[0]
+            if face_index < 0 or face_index >= num_fonts:
+                return False
+            stream.seek(12 + face_index * 4)
+            off_bytes = stream.read(4)
+            if isinstance(off_bytes, bytearray):
+                off_bytes = bytes(off_bytes)
+            if not off_bytes or len(off_bytes) < 4:
+                return False
+            sfnt_off = struct.unpack_from(">I", off_bytes, 0)[0]
+            stream.seek(sfnt_off)
+            hdr = stream.read(12)
+            if isinstance(hdr, bytearray):
+                hdr = bytes(hdr)
+            if not hdr or len(hdr) < 12:
+                return False
+            magic = hdr[:4]
+        if magic not in _SFNT_MAGICS:
+            return False
+        num_tables = struct.unpack_from(">H", hdr, 4)[0]
+        if num_tables <= 0 or num_tables > 4096:
+            return False
+        dir_bytes = stream.read(num_tables * 16)
+        if isinstance(dir_bytes, bytearray):
+            dir_bytes = bytes(dir_bytes)
+        if not dir_bytes:
+            return False
+        actual_tables = len(dir_bytes) // 16
+        cmap_off = None
+        cmap_len = 0
+        for i in range(actual_tables):
+            pos = i * 16
+            if dir_bytes[pos:pos + 4] == b"cmap":
+                cmap_off, cmap_len = struct.unpack_from(">II", dir_bytes, pos + 8)
+                break
+        if cmap_off is None or cmap_len < 4 or cmap_len > _SFNT_MAX_CMAP_BYTES:
+            return False
+        stream.seek(cmap_off)
+        cmap_buf = stream.read(cmap_len)
+        if not cmap_buf or len(cmap_buf) < 4:
+            return False
+        return _cmap_table_supports_codepoints(cmap_buf, codepoints)
+    except Exception:
+        return False
+
+
+def _sfnt_bytes_supports_codepoints(data, codepoints=_SC_PROBE_CODEPOINTS, face_index=0):
+    if isinstance(data, bytearray):
+        data = bytes(data)
+    if not data:
+        return False
+    return _sfnt_stream_supports_codepoints(io.BytesIO(data), codepoints=codepoints, face_index=face_index)
+
+
+def _split_font_face_index(fn_text):
+    face_index = 0
+    load_fn = fn_text
+    if u"@" in fn_text:
+        idx_part, rest = fn_text.split(u"@", 1)
+        if idx_part and idx_part.isdigit() and rest:
+            face_index = int(idx_part)
+            load_fn = rest
+    return face_index, load_fn
+
+
+def _font_supports_sc(fn):
+    if not isinstance(fn, _STR_TYPES) or not fn:
+        return False
+    fn_text = _to_text(fn)
+    if not fn_text:
+        return False
+    active_cjk = _cjk_font_loader_name[0]
+    if active_cjk and not _text_changed(fn_text, active_cjk):
+        return True
+    cached = _font_sc_support_cache.get(fn_text)
+    if cached is not None:
+        return cached
+    face_index, load_fn = _split_font_face_index(fn_text)
+    if load_fn.lower().endswith(u".woff2"):
+        _font_sc_support_cache[fn_text] = False
+        return False
+    supported = False
+    font_file = None
+    try:
+        import renpy.loader as rpy_loader
+        loader_fn = getattr(rpy_loader, "load", None)
+        if loader_fn is not None:
+            try:
+                font_file = loader_fn(load_fn, directory="fonts")
+            except TypeError:
+                font_file = loader_fn(load_fn)
+            if font_file is not None:
+                supported = _sfnt_stream_supports_codepoints(
+                    font_file, _SC_PROBE_CODEPOINTS, face_index=face_index
+                )
+    except Exception:
+        supported = False
+    finally:
+        if font_file is not None:
+            close_fn = getattr(font_file, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    _font_sc_support_cache[fn_text] = supported
+    return supported
+
+
+def _resolve_font_alias(fn):
+    try:
+        import renpy
+        fnm = getattr(renpy.config, "font_name_map", None)
+        if isinstance(fnm, dict) and fn in fnm:
+            return fnm[fn]
+    except Exception:
+        pass
+    return fn
+
+
+def _resolve_font_replacement(fn, bold, italics):
+    try:
+        import renpy
+        frm = getattr(renpy.config, "font_replacement_map", None)
+        if isinstance(frm, dict):
+            return frm.get((fn, bold, italics), (fn, bold, italics))
+    except Exception:
+        pass
+    return (fn, bold, italics)
+
+
+def _is_registered_image_font(fn, size=None, bold=False, italics=False):
+    try:
+        import renpy.text.font as rpy_font
+    except Exception:
+        return False
+    image_fonts = getattr(rpy_font, "image_fonts", None)
+    rep_fn, rep_bold, rep_italics = _resolve_font_replacement(fn, bold, italics)
+    if size is not None:
+        if isinstance(image_fonts, dict) and (rep_fn, size, rep_bold, rep_italics) in image_fonts:
+            return True
+        return False
+    names = getattr(rpy_font, "image_font_names", None)
+    if names and (fn in names or rep_fn in names):
+        return True
+    if isinstance(image_fonts, dict):
+        for key in image_fonts:
+            if isinstance(key, tuple) and len(key) >= 1 and (key[0] == fn or key[0] == rep_fn):
+                return True
+    return False
+
+
+def _should_preserve_font(fn, size=None, bold=False, italics=False):
+    if not isinstance(fn, _STR_TYPES) or not fn:
+        return True
+    fn_text = _to_text(fn)
+    if not fn_text:
+        return True
+    target_fn = _cjk_font_loader_name[0]
+    if target_fn and not _text_changed(fn_text, target_fn):
+        return True
+    if u"twemoji" in fn_text.lower():
+        return True
+    if size is None:
+        aliased = _resolve_font_alias(fn)
+        if not isinstance(aliased, _STR_TYPES) or not aliased:
+            return True
+        if aliased != fn:
+            fn = aliased
+            fn_text = _to_text(fn)
+            if not fn_text or u"twemoji" in fn_text.lower():
+                return True
+            if target_fn and not _text_changed(fn_text, target_fn):
+                return True
+    rep_fn, _rep_bold, _rep_italics = _resolve_font_replacement(fn, bold, italics)
+    if not isinstance(rep_fn, _STR_TYPES) or not rep_fn:
+        return True
+    rep_text = _to_text(rep_fn)
+    if rep_text and u"twemoji" in rep_text.lower():
+        return True
+    if target_fn and rep_text and not _text_changed(rep_text, target_fn):
+        return True
+    if _is_registered_image_font(fn, size=size, bold=bold, italics=italics):
+        return True
+    if _font_supports_sc(rep_fn):
+        return True
+    return False
+
+
+def _retrom_get_font(fn, size, bold, italics, *args, **kwargs):
+    orig = _texthook_originals["get_font"]
+    target_fn = _cjk_font_loader_name[0]
+    h = _active_texthook[0]
+    if (
+        h is not None
+        and h.font_priority
+        and target_fn
+        and isinstance(fn, _STR_TYPES)
+        and fn
+        and not _should_preserve_font(fn, size=size, bold=bold, italics=italics)
+    ):
+        try:
+            return orig(target_fn, size, bold, italics, *args, **kwargs)
+        except Exception:
+            pass
+    return orig(fn, size, bold, italics, *args, **kwargs)
+
+
+def _apply_cjk_font_styles(rebuild=False):
+    cjk_font = _cjk_font_loader_name[0]
+    if not cjk_font:
+        return
+    try:
+        import renpy
+    except Exception:
+        return
+    try:
+        store = getattr(renpy, "store", None)
+        style_ns = getattr(store, "style", None) if store is not None else None
+        default_style = getattr(style_ns, "default", None) if style_ns is not None else None
+        if default_style is not None:
+            cur_default = getattr(default_style, "font", None)
+            if cur_default is None or (
+                isinstance(cur_default, _STR_TYPES)
+                and cur_default
+                and not _should_preserve_font(cur_default)
+            ):
+                default_style.font = cjk_font
+    except Exception:
+        pass
+    try:
+        store = getattr(renpy, "store", None)
+        gui_ns = getattr(store, "gui", None) if store is not None else None
+        if gui_ns is not None:
+            gui_dict = getattr(gui_ns, "__dict__", None)
+            names = list(gui_dict.keys()) if isinstance(gui_dict, dict) else dir(gui_ns)
+            for attr in names:
+                if attr.startswith("_"):
+                    continue
+                if attr == "font" or attr.endswith("_font"):
+                    try:
+                        cur_val = getattr(gui_ns, attr, None)
+                    except Exception:
+                        continue
+                    if cur_val is None and attr == "system_font":
+                        try:
+                            setattr(gui_ns, attr, cjk_font)
+                        except Exception:
+                            pass
+                    elif isinstance(cur_val, _STR_TYPES) and cur_val:
+                        if not _should_preserve_font(cur_val):
+                            try:
+                                setattr(gui_ns, attr, cjk_font)
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+    if rebuild:
+        try:
+            style_mod = getattr(renpy, "style", None)
+            if style_mod is not None and hasattr(style_mod, "rebuild"):
+                style_mod.rebuild()
+        except Exception:
+            pass
+
+
+def _retrom_change_language(*args, **kwargs):
+    orig = _texthook_originals["change_language"]
+    rv = orig(*args, **kwargs)
+    h = _active_texthook[0]
+    if h is not None and h.font_priority and _cjk_font_loader_name[0]:
+        _apply_cjk_font_styles(rebuild=True)
+    return rv
+
+
+def _retrom_texthook_on_language_change():
+    h = _active_texthook[0]
+    if h is not None and h.font_priority and _cjk_font_loader_name[0]:
+        _apply_cjk_font_styles(rebuild=False)
+
+
+def _install_cjk_font_priority():
+    cjk_font, _abs_path = _resolve_cjk_font()
+    if cjk_font is None:
+        return False
+    try:
+        import renpy
+    except Exception:
+        return False
+    try:
+        import renpy.text.font as rpy_font
+        cur_get_font = getattr(rpy_font, "get_font", None)
+        if cur_get_font is not None and _unwrap_func(cur_get_font) is not _retrom_get_font:
+            _texthook_originals["get_font"] = cur_get_font
+            rpy_font.get_font = _retrom_get_font
+            if getattr(rpy_font, "font_cache", None):
+                free_mem = getattr(rpy_font, "free_memory", None)
+                if callable(free_mem):
+                    free_mem()
+    except Exception:
+        pass
+
+    _apply_cjk_font_styles(rebuild=False)
+
+    try:
+        cbs = getattr(renpy.config, "change_language_callbacks", None)
+        if isinstance(cbs, list) and _retrom_texthook_on_language_change not in cbs:
+            cbs.append(_retrom_texthook_on_language_change)
+    except Exception:
+        pass
+
+    try:
+        import renpy.translation as rpy_tl
+        cur_cl = getattr(rpy_tl, "change_language", None)
+        if cur_cl is not None and _unwrap_func(cur_cl) is not _retrom_change_language:
+            _texthook_originals["change_language"] = cur_cl
+            rpy_tl.change_language = _retrom_change_language
+            if hasattr(renpy, "exports") and getattr(renpy.exports, "change_language", None) is cur_cl:
+                renpy.exports.change_language = _retrom_change_language
+            if getattr(renpy, "change_language", None) is cur_cl:
+                renpy.change_language = _retrom_change_language
+    except Exception:
+        pass
+
+    return True
+
+
+def _install_texthook_runtime_hooks():
+    h = _active_texthook[0]
+    if h is None:
+        return
+    try:
+        import renpy
+    except Exception:
+        return
+
+    if h.has_text_rules:
+        # 1. Chain say_menu_text_filter (dialogue + menu items before tokenization)
+        try:
+            cur_filter = getattr(renpy.config, "say_menu_text_filter", None)
+            if _unwrap_func(cur_filter) is not _retrom_say_menu_text_filter:
+                _texthook_originals["say_menu_text_filter"] = cur_filter
+                renpy.config.say_menu_text_filter = _retrom_say_menu_text_filter
+                if cur_filter is None and hasattr(renpy.config, "use_menu_text_filter"):
+                    renpy.config.use_menu_text_filter = True
+        except Exception:
+            pass
+
+        # 2. Wrap ADVCharacter (prefix_suffix, __call__, __str__) and display_say
+        #    Note: On Python 2.7 (Ren'Py 7), getattr(cls, method_name) returns an
+        #    unbound instancemethod whose __func__ is the underlying function.
+        #    Always compare and store the unwrapped function to stay idempotent
+        #    across repeated hook passes (post_init / config.post_init / after_load).
+        try:
+            import renpy.character as rpy_char
+            adv_cls = getattr(rpy_char, "ADVCharacter", None)
+            if adv_cls is not None:
+                cur_ps = _unwrap_func(getattr(adv_cls, "prefix_suffix", None))
+                if cur_ps is not None and cur_ps is not _retrom_adv_prefix_suffix:
+                    _texthook_originals["adv_prefix_suffix"] = cur_ps
+                    adv_cls.prefix_suffix = _retrom_adv_prefix_suffix
+
+                cur_call = _unwrap_func(getattr(adv_cls, "__call__", None))
+                if cur_call is not None and cur_call is not _retrom_adv_call:
+                    _texthook_originals["adv_call"] = cur_call
+                    adv_cls.__call__ = _retrom_adv_call
+
+                cur_str = _unwrap_func(getattr(adv_cls, "__str__", None))
+                if cur_str is not None and cur_str is not _retrom_adv_str:
+                    _texthook_originals["adv_str"] = cur_str
+                    adv_cls.__str__ = _retrom_adv_str
+
+            cur_ds = getattr(rpy_char, "display_say", None)
+            if cur_ds is not None and _unwrap_func(cur_ds) is not _retrom_display_say:
+                _texthook_originals["display_say"] = cur_ds
+                rpy_char.display_say = _retrom_display_say
+                if hasattr(renpy, "exports") and getattr(renpy.exports, "display_say", None) is cur_ds:
+                    renpy.exports.display_say = _retrom_display_say
+                if getattr(renpy, "display_say", None) is cur_ds:
+                    renpy.display_say = _retrom_display_say
+        except Exception:
+            pass
+
+        # 3. Wrap display_menu (preserves choice return values while translating captions)
+        try:
+            exports = getattr(renpy, "exports", None)
+            cur_dm = getattr(exports, "display_menu", None) if exports is not None else None
+            if cur_dm is not None and _unwrap_func(cur_dm) is not _retrom_display_menu:
+                _texthook_originals["display_menu"] = cur_dm
+                exports.display_menu = _retrom_display_menu
+                if getattr(renpy, "display_menu", None) is cur_dm:
+                    renpy.display_menu = _retrom_display_menu
+                try:
+                    import renpy.exports.menuexports as rpy_menuexports
+                    if getattr(rpy_menuexports, "display_menu", None) is cur_dm:
+                        rpy_menuexports.display_menu = _retrom_display_menu
+                except Exception:
+                    pass
+                store = getattr(renpy, "store", None)
+                if store is not None and getattr(store, "menu", None) is cur_dm:
+                    store.menu = _retrom_display_menu
+        except Exception:
+            pass
+
+        # 4. Chain config.replace_text (UI screens / textbuttons / fallback)
+        try:
+            cur_rt = getattr(renpy.config, "replace_text", None)
+            if _unwrap_func(cur_rt) is not _retrom_replace_text:
+                _texthook_originals["replace_text"] = cur_rt
+                renpy.config.replace_text = _retrom_replace_text
+        except Exception:
+            pass
+
+    if h.font_priority:
+        _install_cjk_font_priority()
+
+    try:
+        after_load = getattr(renpy.config, "after_load_callbacks", None)
+        if isinstance(after_load, list) and _retrom_texthook_after_load not in after_load:
+            after_load.append(_retrom_texthook_after_load)
+    except Exception:
+        pass
+
+
+def _retrom_texthook_post_init():
+    _install_texthook_runtime_hooks()
+
+
+def _retrom_config_post_init():
+    orig = _texthook_originals.get("config_post_init")
+    rv = orig() if orig is not None else None
+    _install_texthook_runtime_hooks()
+    return rv
+
+
+def _retrom_texthook_after_load():
+    _install_texthook_runtime_hooks()
+
+
+def _init_texthook():
+    raw = _read_texthook_raw()
+    hook = _parse_texthook_json(raw)
+    if hook is None:
+        return False
+    _active_texthook[0] = hook
+    if hook.font_priority:
+        _resolve_cjk_font()
+    try:
+        import renpy
+        post_init = getattr(renpy.game, "post_init", None)
+        if isinstance(post_init, list) and _retrom_texthook_post_init not in post_init:
+            post_init.append(_retrom_texthook_post_init)
+        cur_cpi = getattr(renpy.config, "post_init", None)
+        if cur_cpi is not None and _unwrap_func(cur_cpi) is not _retrom_config_post_init:
+            _texthook_originals["config_post_init"] = cur_cpi
+            renpy.config.post_init = _retrom_config_post_init
+    except Exception:
+        pass
+    return True
 
 
 _SAVE_ROOT_PREFIX = "/home/web_user/.renpy/"
