@@ -735,10 +735,22 @@ def _install_loader_hooks():
                 return _make_stream(data, name=name)
         return None
 
+    # Bounded in-memory cache for small archive members (eliminates duplicate .rpyc reads
+    # during Script.load_appropriate_file and repeated small UI/script archive opens).
+    _ARCHIVE_CACHE_MAX_ENTRY = 512 * 1024
+    _ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+    _archive_cache = {}        # (afn, name) -> bytes
+    _archive_cache_order = []  # FIFO keys
+    _archive_cache_bytes = [0]
+
     def _retrom_load_archive(name):
         for afn, index in loader.archives:
             if name not in index:
                 continue
+            cache_key = (afn, name)
+            cached_data = _archive_cache.get(cache_key)
+            if cached_data is not None:
+                return _make_stream(cached_data, name=name)
             rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
             if rel is None:
                 rel = afn.lstrip("/")
@@ -757,7 +769,17 @@ def _install_loader_hooks():
                     if start:
                         parts.append(start if isinstance(start, bytes) else start.encode("latin-1"))
                     parts.append(_fetch_range(rel, offset, dlen))
-            return _make_stream(b"".join(parts), name=name)
+            data = b"".join(parts)
+            if 0 < len(data) <= _ARCHIVE_CACHE_MAX_ENTRY:
+                _archive_cache[cache_key] = data
+                _archive_cache_order.append(cache_key)
+                _archive_cache_bytes[0] += len(data)
+                while _archive_cache_bytes[0] > _ARCHIVE_CACHE_MAX_BYTES and _archive_cache_order:
+                    old_key = _archive_cache_order.pop(0)
+                    old_val = _archive_cache.pop(old_key, None)
+                    if old_val is not None:
+                        _archive_cache_bytes[0] -= len(old_val)
+            return _make_stream(data, name=name)
         return None
 
     new_cbs = []
@@ -861,11 +883,42 @@ def _install_loader_hooks():
             pass
 
     # Bounded MEMFS ring cache for audio/video staged for Ren'Py's webaudio HTML5 decoder
-    _media_cache = []      # list of (key, out_path, size)
+    _media_cache = []      # list of (key, fn_low, out_path, size)
     _media_by_key = {}     # (name_str, size) -> out_path
+    _media_by_fn = {}      # normalized audio fn -> out_path
     _media_bytes = [0]
     _MEDIA_MAX_BYTES = 64 * 1024 * 1024
     _media_seq = [0]
+    _pending_audio_fetches = {}  # fn_low -> (req_id, out_path, length)
+
+    def _alloc_media_path(name_str):
+        try:
+            os.makedirs("/tmp/_retrom_media")
+        except OSError:
+            pass
+        _media_seq[0] += 1
+        ext = os.path.splitext(name_str)[1] or ".bin"
+        return "/tmp/_retrom_media/m_%d%s" % (_media_seq[0], ext)
+
+    def _register_staged_media(out, size, key=None, fn_low=None):
+        _media_cache.append((key, fn_low, out, size))
+        if key is not None:
+            _media_by_key[key] = out
+        if fn_low is not None:
+            _media_by_fn[fn_low] = out
+        _media_bytes[0] += size
+        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 1:
+            old_key, old_fn, old_path, old_sz = _media_cache.pop(0)
+            _media_bytes[0] -= old_sz
+            if old_key is not None and _media_by_key.get(old_key) == old_path:
+                del _media_by_key[old_key]
+            if old_fn is not None and _media_by_fn.get(old_fn) == old_path:
+                del _media_by_fn[old_fn]
+            try:
+                os.unlink(old_path)
+            except OSError:
+                pass
+        return out
 
     def _stage_media_file(file_obj):
         str_types = (str, bytes) if IS_PY3 else (basestring,)
@@ -889,6 +942,12 @@ def _install_loader_hooks():
             name_hint = getattr(raw_obj, "path", None) or getattr(raw_obj, "name", None) or getattr(file_obj, "name", None) or "media.bin"
             name_str = name_hint.decode("utf-8", "replace") if (IS_PY3 and isinstance(name_hint, bytes)) else str(name_hint)
             if os.path.exists(name_str):
+                if name_str.startswith("/tmp/_retrom_media/"):
+                    try:
+                        file_obj.close()
+                    except Exception:
+                        pass
+                    return name_str
                 return file_obj
             pos = file_obj.tell()
             file_obj.seek(0)
@@ -899,28 +958,11 @@ def _install_loader_hooks():
             if cached and os.path.exists(cached):
                 return cached
 
-        try:
-            os.makedirs("/tmp/_retrom_media")
-        except OSError:
-            pass
-        _media_seq[0] += 1
-        ext = os.path.splitext(name_str)[1] or ".bin"
-        out = "/tmp/_retrom_media/m_%d%s" % (_media_seq[0], ext)
+        out = _alloc_media_path(name_str)
         with open(out, "wb") as mf:
             mf.write(data)
-        _media_cache.append((key, out, len(data)))
-        _media_by_key[key] = out
-        _media_bytes[0] += len(data)
-        while _media_bytes[0] > _MEDIA_MAX_BYTES and len(_media_cache) > 1:
-            old_key, old_path, old_sz = _media_cache.pop(0)
-            _media_bytes[0] -= old_sz
-            if _media_by_key.get(old_key) == old_path:
-                del _media_by_key[old_key]
-            try:
-                os.unlink(old_path)
-            except OSError:
-                pass
-        return out
+        fn_low = name_str.lstrip("/").lower()
+        return _register_staged_media(out, len(data), key=key, fn_low=fn_low)
 
     def _wrap_audio_module():
         try:
@@ -962,19 +1004,20 @@ def _install_loader_hooks():
 
     _unsupported_video_names = set()
 
-    def _peek_game_bytes(name, limit=16):
+    def _peek_game_bytes(name, limit=16, audio_fallback=True):
         clean = name.lstrip("/")
         cands = [clean]
-        if not clean.lower().startswith("audio/"):
+        if audio_fallback and not clean.lower().startswith("audio/"):
             cands.insert(0, "audio/" + clean)
         for cand in cands:
-            memfs_path = "/game/" + cand
-            if os.path.isfile(memfs_path):
-                try:
-                    with open(memfs_path, "rb") as mf:
-                        return mf.read(limit)
-                except Exception:
-                    pass
+            for base_dir in ("/game/", "/renpy/common/"):
+                memfs_path = base_dir + cand
+                if os.path.isfile(memfs_path):
+                    try:
+                        with open(memfs_path, "rb") as mf:
+                            return mf.read(limit)
+                    except Exception:
+                        pass
             rel = _resolve_game_rel(cand)
             if rel is not None and not rel.lower().endswith((".rpa", ".rpi")):
                 sz = _manifest_files.get(rel, 0)
@@ -995,6 +1038,9 @@ def _install_loader_hooks():
                         break
                 if matched is None:
                     continue
+                cached_entry = _archive_cache.get((afn, matched))
+                if cached_entry is not None:
+                    return cached_entry[:limit]
                 rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
                 if rel is None:
                     rel = afn.lstrip("/")
@@ -1031,16 +1077,119 @@ def _install_loader_hooks():
                 return b"".join(parts)
         return None
 
+    def _resolve_single_media_source(name):
+        clean = name.lstrip("/")
+        cands = [clean]
+        if not clean.lower().startswith("audio/"):
+            cands.insert(0, "audio/" + clean)
+        for cand in cands:
+            memfs_path = "/game/" + cand
+            if os.path.isfile(memfs_path):
+                return None
+            rel = _resolve_game_rel(cand)
+            if rel is not None and not rel.lower().endswith((".rpa", ".rpi")):
+                sz = _manifest_files.get(rel, 0)
+                if sz > 0:
+                    return (rel, 0, sz)
+        lower_map = getattr(loader, "lower_map", None)
+        for cand in cands:
+            lookup_names = [cand]
+            if lower_map is not None:
+                mapped = lower_map.get(unicodedata.normalize("NFC", cand.lower()))
+                if mapped and mapped not in lookup_names:
+                    lookup_names.append(mapped)
+            for afn, index in loader.archives:
+                matched = None
+                for ln in lookup_names:
+                    if ln in index:
+                        matched = ln
+                        break
+                if matched is None:
+                    continue
+                segs = index[matched]
+                if len(segs) != 1:
+                    return None
+                t = segs[0]
+                if len(t) == 2:
+                    offset, dlen = t
+                    start = b""
+                elif len(t) >= 3:
+                    offset, dlen, start = t[0], t[1], t[2]
+                else:
+                    return None
+                if start:
+                    return None
+                rel = _resolve_game_rel(afn[6:] if afn[:6].lower() == "/game/" else afn)
+                if rel is None:
+                    rel = afn.lstrip("/")
+                if rel in _manifest_files and dlen > 0:
+                    return (rel, offset, dlen)
+        return None
+
+    # Fast header-only renpy.image_size() avoiding full-image download and CPU decode
+    # when game init scripts query image dimensions for layout/scaling (e.g. bg_fit).
+    _image_size_cache = {}
+    try:
+        orig_image_size = getattr(renpy, "image_size", None)
+        if orig_image_size is None and hasattr(renpy, "exports"):
+            orig_image_size = getattr(renpy.exports, "image_size", None)
+        if orig_image_size is not None and not getattr(orig_image_size, "_retrom_fast_size", False):
+            def _retrom_image_size(im_arg):
+                try:
+                    disp = renpy.easy.displayable(im_arg)
+                    im_cls = getattr(getattr(renpy.display, "im", None), "Image", None)
+                    if (
+                        im_cls is not None
+                        and type(disp) is im_cls
+                        and not getattr(disp, "is_svg", False)
+                        and getattr(disp, "oversample", None) is None
+                        and isinstance(getattr(disp, "filename", None), _STR_TYPES)
+                    ):
+                        fn = disp.filename
+                        if IS_PY3 and isinstance(fn, bytes):
+                            fn = fn.decode("utf-8", "replace")
+                        cached_sz = _image_size_cache.get(fn)
+                        if cached_sz is not None:
+                            return cached_sz
+                        for peek_limit in (4096, 65536):
+                            hdr = _peek_game_bytes(fn, peek_limit, audio_fallback=False)
+                            if not hdr:
+                                break
+                            parsed_sz = _parse_image_header_size(hdr)
+                            if parsed_sz is not None:
+                                _image_size_cache[fn] = parsed_sz
+                                return parsed_sz
+                            if len(hdr) < peek_limit:
+                                break
+                except Exception:
+                    pass
+                return orig_image_size(im_arg)
+
+            _retrom_image_size._retrom_fast_size = True
+            if hasattr(renpy, "image_size"):
+                renpy.image_size = _retrom_image_size
+            if hasattr(renpy, "exports") and hasattr(renpy.exports, "image_size"):
+                renpy.exports.image_size = _retrom_image_size
+            try:
+                import renpy.exports.displayexports as _rpy_dexp
+                if hasattr(_rpy_dexp, "image_size"):
+                    _rpy_dexp.image_size = _retrom_image_size
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     try:
         import renpy.audio.audio as rpy_audio
         orig_audio_load = getattr(rpy_audio, "load", None)
+        audio_not_ready = getattr(rpy_audio, "AudioNotReady", None)
         if orig_audio_load is not None and not getattr(orig_audio_load, "_retrom_video_precheck", False):
             def _retrom_audio_load(fn):
                 try:
                     str_types = (str, bytes) if IS_PY3 else (basestring,)
                     if isinstance(fn, str_types):
                         fn_str = fn.decode("utf-8", "replace") if (IS_PY3 and isinstance(fn, bytes)) else fn
-                        fn_low = fn_str.lower()
+                        fn_low = fn_str.lstrip("/").lower()
                         if fn_low.endswith(_VIDEO_PRECHECK_EXTS):
                             if fn_low in _unsupported_video_names:
                                 return _RetromUnsupportedVideo(fn_str)
@@ -1056,6 +1205,45 @@ def _install_loader_hooks():
                             if _is_browser_unsupported_video_header(hdr):
                                 _unsupported_video_names.add(fn_low)
                                 return _RetromUnsupportedVideo(fn_str)
+                        elif fn_low.endswith(_AUDIO_STREAM_EXTS) and "<" not in fn_str:
+                            # 1. Reuse already-staged MEMFS file immediately (avoids duplicate fetches on play+queue loop)
+                            alt_low = fn_low[6:] if fn_low.startswith("audio/") else "audio/" + fn_low
+                            for cand_low in (fn_low, alt_low):
+                                staged = _media_by_fn.get(cand_low)
+                                if staged and os.path.isfile(staged):
+                                    return open(staged, "rb")
+                            # 2. Poll any in-flight non-blocking background audio fetch
+                            if emscripten is not None and audio_not_ready is not None:
+                                pending = _pending_audio_fetches.get(fn_low)
+                                if pending is not None:
+                                    req_id, out_path, length = pending
+                                    st = _js_int("window.__retromFetchStatus(%d)" % req_id)
+                                    if st == 0:
+                                        return audio_not_ready
+                                    del _pending_audio_fetches[fn_low]
+                                    if st == 1 and os.path.isfile(out_path):
+                                        _register_staged_media(out_path, length, fn_low=fn_low)
+                                        return open(out_path, "rb")
+                                    try:
+                                        os.unlink(out_path)
+                                    except OSError:
+                                        pass
+                                else:
+                                    src = _resolve_single_media_source(fn_str)
+                                    if src is not None:
+                                        rel, offset, length = src
+                                        if length >= _ASYNC_AUDIO_MIN_BYTES:
+                                            out_path = _alloc_media_path(fn_str)
+                                            req_id = _js_int(
+                                                "window.__retromFetchRange(%s, %d, %d, %s, true)"
+                                                % (json.dumps(rel), int(offset), int(length), json.dumps(out_path))
+                                            )
+                                            if req_id == 0 and os.path.isfile(out_path):
+                                                _register_staged_media(out_path, length, fn_low=fn_low)
+                                                return open(out_path, "rb")
+                                            if req_id > 0:
+                                                _pending_audio_fetches[fn_low] = (req_id, out_path, length)
+                                                return audio_not_ready
                 except Exception:
                     pass
                 return orig_audio_load(fn)
@@ -2524,6 +2712,233 @@ _VIDEO_PRECHECK_EXTS = (
     ".avi", ".wmv", ".asf", ".flv", ".mkv",
     ".webm", ".mp4", ".m4v", ".ogv", ".mov",
 )
+
+_AUDIO_STREAM_EXTS = (
+    ".ogg", ".oga", ".opus", ".mp3", ".wav", ".flac", ".m4a", ".aac",
+)
+_ASYNC_AUDIO_MIN_BYTES = 64 * 1024
+
+
+def _byte_at(data, index):
+    v = data[index]
+    return v if isinstance(v, int) else ord(v)
+
+
+def _read_isobmff_box(data, pos, end):
+    if pos + 8 > end:
+        return None
+    size = struct.unpack(">I", data[pos:pos + 4])[0]
+    btype = data[pos + 4:pos + 8]
+    hdr_len = 8
+    if size == 1:
+        if pos + 16 > end:
+            return None
+        size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+        hdr_len = 16
+    elif size == 0:
+        size = end - pos
+    if size < hdr_len or pos + size > end:
+        return None
+    return (btype, pos + hdr_len, pos + size)
+
+
+def _parse_avif_ispe_size(data):
+    n = len(data)
+    if n < 16 or data[4:8] != b"ftyp" or data[8:12] not in (b"avif", b"avis", b"mif1", b"msf1"):
+        return None
+    pos = 0
+    meta_start = None
+    meta_end = None
+    while pos < n:
+        box = _read_isobmff_box(data, pos, n)
+        if box is None:
+            return None
+        btype, c_start, c_end = box
+        if btype == b"meta":
+            meta_start = c_start + 4
+            meta_end = c_end
+            break
+        pos = c_end
+    if meta_start is None or meta_start > meta_end:
+        return None
+    pitm_id = None
+    ipco_bounds = None
+    ipma_bounds = []
+    pos = meta_start
+    while pos < meta_end:
+        box = _read_isobmff_box(data, pos, meta_end)
+        if box is None:
+            return None
+        btype, c_start, c_end = box
+        if btype == b"pitm" and c_start + 6 <= c_end:
+            ver = _byte_at(data, c_start)
+            if ver == 0:
+                pitm_id = struct.unpack(">H", data[c_start + 4:c_start + 6])[0]
+            elif c_start + 8 <= c_end:
+                pitm_id = struct.unpack(">I", data[c_start + 4:c_start + 8])[0]
+        elif btype == b"iprp":
+            p2 = c_start
+            while p2 < c_end:
+                box2 = _read_isobmff_box(data, p2, c_end)
+                if box2 is None:
+                    return None
+                t2, s2, e2 = box2
+                if t2 == b"ipco":
+                    ipco_bounds = (s2, e2)
+                elif t2 == b"ipma":
+                    ipma_bounds.append((s2, e2))
+                p2 = e2
+        pos = c_end
+    if ipco_bounds is None:
+        return None
+    ispe_by_idx = {}
+    transform_indices = set()
+    p3, e3 = ipco_bounds
+    prop_idx = 0
+    while p3 < e3:
+        box3 = _read_isobmff_box(data, p3, e3)
+        if box3 is None:
+            return None
+        t3, s3, next_p3 = box3
+        prop_idx += 1
+        if t3 == b"ispe" and s3 + 12 <= next_p3:
+            w, h = struct.unpack(">II", data[s3 + 4:s3 + 12])
+            if w > 0 and h > 0:
+                ispe_by_idx[prop_idx] = (w, h)
+        elif t3 in (b"irot", b"imir", b"clap"):
+            transform_indices.add(prop_idx)
+        p3 = next_p3
+    if not ispe_by_idx:
+        return None
+    if pitm_id is not None and ipma_bounds:
+        primary_props = []
+        for m_start, m_end in ipma_bounds:
+            if m_start + 8 > m_end:
+                continue
+            ver = _byte_at(data, m_start)
+            flags = (_byte_at(data, m_start + 1) << 16) | (_byte_at(data, m_start + 2) << 8) | _byte_at(data, m_start + 3)
+            entry_count = struct.unpack(">I", data[m_start + 4:m_start + 8])[0]
+            mp = m_start + 8
+            for _ in range(entry_count):
+                if ver < 1:
+                    if mp + 3 > m_end:
+                        break
+                    item_id = struct.unpack(">H", data[mp:mp + 2])[0]
+                    mp += 2
+                else:
+                    if mp + 5 > m_end:
+                        break
+                    item_id = struct.unpack(">I", data[mp:mp + 4])[0]
+                    mp += 4
+                assoc_count = _byte_at(data, mp)
+                mp += 1
+                for _ in range(assoc_count):
+                    if flags & 1:
+                        if mp + 2 > m_end:
+                            break
+                        pidx = struct.unpack(">H", data[mp:mp + 2])[0] & 0x7FFF
+                        mp += 2
+                    else:
+                        if mp + 1 > m_end:
+                            break
+                        pidx = _byte_at(data, mp) & 0x7F
+                        mp += 1
+                    if item_id == pitm_id:
+                        primary_props.append(pidx)
+        if primary_props:
+            for pidx in primary_props:
+                if pidx in transform_indices:
+                    return None
+            for pidx in primary_props:
+                if pidx in ispe_by_idx:
+                    return ispe_by_idx[pidx]
+            return None
+    if transform_indices:
+        return None
+    unique_sizes = set(ispe_by_idx.values())
+    if len(unique_sizes) == 1:
+        return next(iter(unique_sizes))
+    return None
+
+
+def _parse_image_header_size(data):
+    """Parse (width, height) from image container headers without decoding pixels."""
+    if not data:
+        return None
+    if isinstance(data, bytearray):
+        data = bytes(data)
+    n = len(data)
+    # PNG: signature + IHDR
+    if n >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+    # GIF87a / GIF89a
+    if n >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (w, h) if w > 0 and h > 0 else None
+    # BMP
+    if n >= 26 and data[:2] == b"BM":
+        dib_size = struct.unpack("<I", data[14:18])[0]
+        if dib_size >= 40:
+            w, h = struct.unpack("<ii", data[18:26])
+            return (w, abs(h)) if w > 0 and h != 0 else None
+        if dib_size == 12:
+            w, h = struct.unpack("<HH", data[18:22])
+            return (w, h) if w > 0 and h > 0 else None
+        return None
+    # WebP (VP8X / VP8L / VP8 )
+    if n >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        tag = data[12:16]
+        if tag == b"VP8X":
+            flags = _byte_at(data, 20)
+            if flags & 0x08:  # EXIF metadata present: fall back to decoder
+                return None
+            w = 1 + (_byte_at(data, 24) | (_byte_at(data, 25) << 8) | (_byte_at(data, 26) << 16))
+            h = 1 + (_byte_at(data, 27) | (_byte_at(data, 28) << 8) | (_byte_at(data, 29) << 16))
+            return (w, h) if w > 0 and h > 0 else None
+        if tag == b"VP8L" and _byte_at(data, 20) == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+        if tag == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", data[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        return None
+    # JPEG
+    if n >= 4 and data[:2] == b"\xff\xd8":
+        pos = 2
+        while pos + 2 <= n:
+            if _byte_at(data, pos) != 0xFF:
+                return None
+            while pos < n and _byte_at(data, pos) == 0xFF:
+                pos += 1
+            if pos >= n:
+                return None
+            marker = _byte_at(data, pos)
+            pos += 1
+            if marker == 0xD9 or marker == 0xDA:  # EOI / SOS
+                return None
+            if marker == 0x01 or (0xD0 <= marker <= 0xD8):
+                continue
+            if pos + 2 > n:
+                return None
+            seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+            if seg_len < 2:
+                return None
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if pos + 7 > n:
+                    return None
+                h, w = struct.unpack(">HH", data[pos + 3:pos + 7])
+                return (w, h) if w > 0 and h > 0 else None
+            pos += seg_len
+        return None
+    # AVIF / HEIF (ISO BMFF)
+    if n >= 16 and data[4:8] == b"ftyp":
+        return _parse_avif_ispe_size(data)
+    return None
 
 
 class _RetromUnsupportedVideo(object):

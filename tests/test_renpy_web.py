@@ -1632,5 +1632,307 @@ sandbox.renpyAudio.disconnectFilter = () => {};
         self.assertEqual(report["image_font_registrations"], ["game/script.rpy"])
 
 
+class TestImageHeaderSizeAndStartupOptimizations(unittest.TestCase):
+    @staticmethod
+    def _box(btype, payload):
+        return struct.pack(">I", 8 + len(payload)) + btype + payload
+
+    def _build_avif(self, width, height, extra_props=(), thumb=None):
+        ftyp = self._box(b"ftyp", b"avif\x00\x00\x00\x00avifmif1")
+        ispe_primary = self._box(b"ispe", struct.pack(">III", 0, width, height))
+        props = [ispe_primary]
+        for pt, pp in extra_props:
+            props.append(self._box(pt, pp))
+        if thumb is not None:
+            props.append(self._box(b"ispe", struct.pack(">III", 0, thumb[0], thumb[1])))
+        ipco = self._box(b"ipco", b"".join(props))
+        # ipma: version 0, flags 0, 1 or 2 items
+        ipma_entries = []
+        primary_assocs = bytes([1 | 0x80] + [i + 2 for i in range(len(extra_props))])
+        ipma_entries.append(struct.pack(">HB", 1, len(primary_assocs)) + primary_assocs)
+        if thumb is not None:
+            thumb_idx = 2 + len(extra_props)
+            ipma_entries.append(struct.pack(">HBB", 2, 1, thumb_idx | 0x80))
+        ipma = self._box(b"ipma", struct.pack(">II", 0, len(ipma_entries)) + b"".join(ipma_entries))
+        iprp = self._box(b"iprp", ipco + ipma)
+        pitm = self._box(b"pitm", struct.pack(">IH", 0, 1))
+        meta = self._box(b"meta", struct.pack(">I", 0) + pitm + iprp)
+        return ftyp + meta
+
+    def test_parse_image_header_size_formats_and_fallbacks(self):
+        # PNG
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1920, 1080) + b"\x08\x06\x00\x00\x00"
+        self.assertEqual(retrom_main._parse_image_header_size(png), (1920, 1080))
+
+        # GIF89a
+        gif = b"GIF89a" + struct.pack("<HH", 640, 480) + b"\x00\x00\x00"
+        self.assertEqual(retrom_main._parse_image_header_size(gif), (640, 480))
+
+        # BMP (negative top-down height)
+        bmp = b"BM" + b"\x00" * 12 + struct.pack("<Iii", 40, 800, -600) + b"\x00" * 10
+        self.assertEqual(retrom_main._parse_image_header_size(bmp), (800, 600))
+
+        # WebP VP8X (no EXIF)
+        w, h = 3840 - 1, 2160 - 1
+        vp8x = (
+            b"RIFF\x00\x00\x00\x00WEBPVP8X"
+            + struct.pack("<I", 10)
+            + bytes([0x20, 0, 0, 0, w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF])
+        )
+        self.assertEqual(retrom_main._parse_image_header_size(vp8x), (3840, 2160))
+
+        # WebP VP8X with EXIF flag -> None (safe fallback)
+        vp8x_exif = vp8x[:20] + bytes([0x28]) + vp8x[21:]
+        self.assertIsNone(retrom_main._parse_image_header_size(vp8x_exif))
+
+        # WebP VP8L
+        bits = (1280 - 1) | ((720 - 1) << 14)
+        vp8l = b"RIFF\x00\x00\x00\x00WEBPVP8L" + struct.pack("<IBI", 10, 0x2F, bits) + b"\x00" * 10
+        self.assertEqual(retrom_main._parse_image_header_size(vp8l), (1280, 720))
+
+        # WebP VP8 lossy
+        vp8 = b"RIFF\x00\x00\x00\x00WEBPVP8 " + struct.pack("<I", 10) + b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 1024, 768)
+        self.assertEqual(retrom_main._parse_image_header_size(vp8), (1024, 768))
+
+        # JPEG with APP0 + SOF2
+        jpeg = (
+            b"\xff\xd8"
+            + b"\xff\xe0" + struct.pack(">H", 6) + b"JFIF"
+            + b"\xff\xc2" + struct.pack(">HBHH", 11, 8, 1440, 2560) + b"\x03\x01\x11\x00"
+        )
+        self.assertEqual(retrom_main._parse_image_header_size(jpeg), (2560, 1440))
+
+        # AVIF primary + thumbnail disambiguation
+        avif = self._build_avif(2560, 1440, thumb=(320, 180))
+        self.assertEqual(retrom_main._parse_image_header_size(avif), (2560, 1440))
+
+        # AVIF with irot rotation -> None (safe fallback)
+        avif_rot = self._build_avif(2560, 1440, extra_props=[(b"irot", b"\x01")])
+        self.assertIsNone(retrom_main._parse_image_header_size(avif_rot))
+
+        # Truncated / empty / unknown -> None
+        self.assertIsNone(retrom_main._parse_image_header_size(avif[:20]))
+        self.assertIsNone(retrom_main._parse_image_header_size(b""))
+        self.assertIsNone(retrom_main._parse_image_header_size(b"not an image"))
+
+    def test_loader_hooks_cache_small_rpyc_fast_image_size_and_nonblocking_audio(self):
+        png_bytes = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 2560, 1440) + b"\x00" * 64
+        rpyc_bytes = b"RENPY RPC2" + b"\x00" * 128
+        bgm_bytes = b"OggS" + b"\x11" * (128 * 1024)
+        archive_blob = rpyc_bytes + png_bytes + bgm_bytes
+        rpyc_off = 0
+        png_off = len(rpyc_bytes)
+        bgm_off = png_off + len(png_bytes)
+
+        fetch_calls = []
+        async_fetches = {}
+        next_req = [100]
+        temp_files = []
+
+        def fake_fetch_range(rel, offset, length):
+            fetch_calls.append((rel, offset, length))
+            return archive_blob[offset:offset + length]
+
+        class FakeEmscripten(object):
+            def run_script_int(self, code):
+                if "__retromFetchRange(" in code:
+                    # Parse args from window.__retromFetchRange(rel, off, len, out, true)
+                    inner = code.split("__retromFetchRange(", 1)[1].rsplit(")", 1)[0]
+                    parts = [p.strip() for p in inner.split(",")]
+                    rel = json.loads(parts[0])
+                    off = int(parts[1])
+                    length = int(parts[2])
+                    out_path = json.loads(parts[3])
+                    bg = len(parts) >= 5 and parts[4] == "true"
+                    self.assert_bg_flag(bg)
+                    fetch_calls.append((rel, off, length, "bg"))
+                    req_id = next_req[0]
+                    next_req[0] += 1
+                    async_fetches[req_id] = [0, out_path, archive_blob[off:off + length]]
+                    temp_files.append(out_path)
+                    return req_id
+                if "__retromFetchStatus(" in code:
+                    req_id = int(code.split("(", 1)[1].split(")", 1)[0])
+                    st, out_path, payload = async_fetches[req_id]
+                    if st == 1 and not os.path.exists(out_path):
+                        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                        with open(out_path, "wb") as f:
+                            f.write(payload)
+                    return st
+                return 0
+
+            def assert_bg_flag(self, bg):
+                if not bg:
+                    raise AssertionError("Expected background=true for non-blocking audio fetch")
+
+            def run_script(self, code):
+                pass
+
+            def sleep(self, ms):
+                pass
+
+        # Minimal fake renpy module graph for _install_loader_hooks()
+        fake_renpy = types.ModuleType("renpy")
+        fake_config = types.ModuleType("renpy.config")
+        fake_config.force_archives = False
+        fake_config.archives = []
+        fake_loader = types.ModuleType("renpy.loader")
+        fake_loader.archives = [("/game/archive.rpa", {
+            "script.rpyc": [(rpyc_off, len(rpyc_bytes))],
+            "images/bg/sky.png": [(png_off, len(png_bytes))],
+            "audio/bgm/theme.ogg": [(bgm_off, len(bgm_bytes))],
+        })]
+        fake_loader.lower_map = {}
+        fake_loader.load_from_filesystem = lambda name: None
+        fake_loader.load_from_archive = lambda name: None
+        fake_loader.file_open_callbacks = [fake_loader.load_from_filesystem, fake_loader.load_from_archive]
+        fake_loader.walkdir = lambda path, elide=None: iter(())
+        fake_loader.transfn = lambda name: (_ for _ in ()).throw(IOError(name))
+
+        class FakeImage(object):
+            is_svg = False
+            oversample = None
+
+            def __init__(self, filename, oversample=None):
+                self.filename = filename
+                self.oversample = oversample
+
+        class FakeScaledImage(FakeImage):
+            pass
+
+        orig_image_size_calls = []
+
+        def orig_image_size(im_arg):
+            orig_image_size_calls.append(im_arg)
+            return (999, 888)
+
+        fake_easy = types.ModuleType("renpy.easy")
+        fake_easy.displayable = lambda x: FakeImage(x) if isinstance(x, str) else x
+        fake_im = types.ModuleType("renpy.display.im")
+        fake_im.Image = FakeImage
+        fake_display = types.ModuleType("renpy.display")
+        fake_display.im = fake_im
+        fake_dcore = types.ModuleType("renpy.display.core")
+        fake_dcore.Interface = type("Interface", (object,), {})
+        fake_script = types.ModuleType("renpy.script")
+        fake_script.Script = type("Script", (object,), {"load_appropriate_file": lambda self, *a: None})
+        fake_pygame = types.ModuleType("renpy.pygame")
+        fake_iostream = types.ModuleType("renpy.pygame.iostream")
+        fake_iostream.IOBuffer = lambda data, name=None: io.BytesIO(data)
+        fake_audio_pkg = types.ModuleType("renpy.audio")
+        fake_audio = types.ModuleType("renpy.audio.audio")
+        audio_not_ready = object()
+        fake_audio.AudioNotReady = audio_not_ready
+        orig_audio_calls = []
+        fake_audio.load = lambda fn: (orig_audio_calls.append(fn), io.BytesIO(b"fallback"))[1]
+        fake_audio.init = lambda: None
+        fake_rps = types.ModuleType("renpy.audio.renpysound")
+        fake_rps.play = lambda ch, f, *a, **kw: f
+        fake_rps.queue = lambda ch, f, *a, **kw: f
+        fake_exports = types.ModuleType("renpy.exports")
+        fake_exports.image_size = orig_image_size
+        fake_dexp = types.ModuleType("renpy.exports.displayexports")
+        fake_dexp.image_size = orig_image_size
+        fake_py = types.ModuleType("renpy.python")
+        fake_py.py_compile = lambda *a, **kw: None
+
+        fake_renpy.config = fake_config
+        fake_renpy.loader = fake_loader
+        fake_renpy.easy = fake_easy
+        fake_renpy.display = fake_display
+        fake_renpy.exports = fake_exports
+        fake_renpy.image_size = orig_image_size
+
+        injected = {
+            "renpy": fake_renpy,
+            "renpy.config": fake_config,
+            "renpy.loader": fake_loader,
+            "renpy.easy": fake_easy,
+            "renpy.display": fake_display,
+            "renpy.display.im": fake_im,
+            "renpy.display.core": fake_dcore,
+            "renpy.script": fake_script,
+            "renpy.pygame": fake_pygame,
+            "renpy.pygame.iostream": fake_iostream,
+            "renpy.audio": fake_audio_pkg,
+            "renpy.audio.audio": fake_audio,
+            "renpy.audio.renpysound": fake_rps,
+            "renpy.exports": fake_exports,
+            "renpy.exports.displayexports": fake_dexp,
+            "renpy.python": fake_py,
+        }
+        saved_mods = {k: sys.modules.get(k) for k in injected}
+        saved_manifest = dict(retrom_main._manifest_files)
+        saved_lower = dict(retrom_main._manifest_lower)
+        saved_fetch = retrom_main._fetch_range
+        saved_em = retrom_main.emscripten
+        saved_init_th = retrom_main._init_texthook
+        try:
+            sys.modules.update(injected)
+            retrom_main._manifest_files.clear()
+            retrom_main._manifest_lower.clear()
+            retrom_main._manifest_files["game/archive.rpa"] = len(archive_blob)
+            retrom_main._manifest_lower["game/archive.rpa"] = "game/archive.rpa"
+            retrom_main._fetch_range = fake_fetch_range
+            retrom_main.emscripten = FakeEmscripten()
+            retrom_main._init_texthook = lambda: False
+
+            retrom_main._install_loader_hooks()
+
+            # 1. Duplicate .rpyc load hits archive cache on 2nd open -> only 1 fetch!
+            s1 = fake_loader.load_from_archive("script.rpyc")
+            s2 = fake_loader.load_from_archive("script.rpyc")
+            self.assertEqual(s1.read(), rpyc_bytes)
+            self.assertEqual(s2.read(), rpyc_bytes)
+            self.assertEqual(len(fetch_calls), 1)
+
+            # 2. Fast renpy.image_size parses PNG header without calling orig_image_size and caches repeat calls
+            self.assertEqual(fake_renpy.image_size("images/bg/sky.png"), (2560, 1440))
+            self.assertEqual(fake_renpy.image_size("images/bg/sky.png"), (2560, 1440))
+            self.assertEqual(orig_image_size_calls, [])
+            self.assertEqual(len(fetch_calls), 2)
+            # Subclass or oversampled image falls back cleanly to orig_image_size
+            self.assertEqual(fake_renpy.image_size(FakeScaledImage("images/bg/sky.png")), (999, 888))
+            self.assertEqual(fake_renpy.image_size(FakeImage("images/bg/sky.png", oversample=2.0)), (999, 888))
+            self.assertEqual(len(orig_image_size_calls), 2)
+
+            # 3. Non-blocking BGM load returns AudioNotReady while pending, then reuses staged MEMFS on repeat calls
+            first = fake_audio.load("audio/bgm/theme.ogg")
+            self.assertIs(first, audio_not_ready)
+            self.assertEqual(len(fetch_calls), 3)
+            # Poll while still in flight -> still AudioNotReady, zero extra fetches
+            self.assertIs(fake_audio.load("audio/bgm/theme.ogg"), audio_not_ready)
+            self.assertEqual(len(fetch_calls), 3)
+            # Complete background download -> returns staged file handle, and 2nd call (loop queue) reuses it!
+            async_fetches[100][0] = 1
+            ready_f1 = fake_audio.load("audio/bgm/theme.ogg")
+            self.assertIsNot(ready_f1, audio_not_ready)
+            self.assertEqual(ready_f1.read(), bgm_bytes)
+            ready_f1.close()
+            ready_f2 = fake_audio.load("bgm/theme.ogg")
+            self.assertEqual(ready_f2.read(), bgm_bytes)
+            ready_f2.close()
+            self.assertEqual(len(fetch_calls), 3)
+            self.assertEqual(orig_audio_calls, [])
+        finally:
+            for p in temp_files:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            retrom_main._fetch_range = saved_fetch
+            retrom_main.emscripten = saved_em
+            retrom_main._init_texthook = saved_init_th
+            retrom_main._manifest_files.clear()
+            retrom_main._manifest_files.update(saved_manifest)
+            retrom_main._manifest_lower.clear()
+            retrom_main._manifest_lower.update(saved_lower)
+            for k, old in saved_mods.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+
 if __name__ == "__main__":
     unittest.main()
