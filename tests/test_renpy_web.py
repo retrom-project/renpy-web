@@ -1346,14 +1346,77 @@ class TestDeterministicBuildAndPatches(unittest.TestCase):
                 self.assertIn("_rpy_valid_digests", script_py)
                 self.assertIn("del renpy.parser.parse_errors[_prev_pe:]", script_py)
 
-                # 5. main.py included and matches src/retrom_main.py
+                # 5. im.py (7 & 8) and video.py (8) ignore non-numeric '@' modifiers while preserving oversample
+                im_py = zf.read("renpy/display/im.py").decode("utf-8-sig")
+                ast.parse(im_py, filename="im.py")
+                self.assertNotIn("Unknown image modifier", im_py)
+                self.assertIn("oversample = float(i)", im_py)
+                if is_r8:
+                    video_py = zf.read("renpy/display/video.py").decode("utf-8-sig")
+                    ast.parse(video_py, filename="video.py")
+                    self.assertNotIn("Unknown movie modifier", video_py)
+                    self.assertIn("oversample = float(i)", video_py)
+
+                # 6. main.py included and matches src/retrom_main.py
                 with open(os.path.join(REPO_ROOT, "src", "retrom_main.py"), "rb") as f:
                     expected_main = f.read()
                 self.assertEqual(zf.read("main.py"), expected_main)
 
-                # 6. Ren'Py 8 bundles built-in CJK font _WenQuanYiMicroHei.woff2
+                # 7. Ren'Py 8 bundles built-in CJK font _WenQuanYiMicroHei.woff2
                 if is_r8:
                     self.assertIn("renpy/common/_WenQuanYiMicroHei.woff2", zf.namelist())
+
+    def test_patched_im_and_video_ignore_non_numeric_at_modifiers(self):
+        def eval_im_modifiers(src, filename):
+            # Execute the exact patched '@' parsing block extracted from im.py
+            anchor = 'if "@" in filename:'
+            start = src.index(anchor)
+            lines = src[start:].splitlines()
+            block = [lines[0]]
+            for line in lines[1:]:
+                if line.strip() == "" or line.startswith("            "):
+                    block.append(line)
+                else:
+                    break
+            code = "\n".join(line[8:] if line.startswith("        ") else line for line in block)
+            ns = {"filename": filename, "properties": {}}
+            exec(compile(code, "im_at_block.py", "exec"), ns)
+            return ns["properties"]
+
+        for rel_zip in ("renpy8/engine8.zip", "renpy7/engine7.zip"):
+            with zipfile.ZipFile(os.path.join(self.tmpdir, rel_zip), "r") as zf:
+                im_py = zf.read("renpy/display/im.py").decode("utf-8-sig")
+            # Legacy iOS icon / arbitrary '@' in filename or dir: ignored without exception
+            self.assertEqual(eval_im_modifiers(im_py, "images/AppIcon-iPad72x72@2x~ipad.png"), {})
+            self.assertEqual(eval_im_modifiers(im_py, "images/artist@studio/cg.png"), {})
+            self.assertEqual(eval_im_modifiers(im_py, "images/empty@.png"), {})
+            # Valid numeric oversampling preserved
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@2.png"), {"oversample": 2.0})
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@1.5.png"), {"oversample": 1.5})
+            # Mixed numeric + unknown token: numeric applied, unknown ignored
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@2,legacy.png"), {"oversample": 2.0})
+
+        with zipfile.ZipFile(os.path.join(self.tmpdir, "renpy8/engine8.zip"), "r") as zf:
+            video_py = zf.read("renpy/display/video.py").decode("utf-8-sig")
+        anchor = 'if "@" in filename:'
+        start = video_py.index(anchor)
+        lines = video_py[start:].splitlines()
+        block = [lines[0]]
+        for line in lines[1:]:
+            if line.strip() == "" or line.startswith("            "):
+                block.append(line)
+            else:
+                break
+        vcode = "\n".join(line[8:] if line.startswith("        ") else line for line in block)
+        for fn, expected in [
+            ("movies/op@2x~ipad.webm", 1.0),
+            ("movies/artist@studio/ed.webm", 1.0),
+            ("movies/op@2.webm", 2.0),
+            ("<from 1>movies/op@1.5.webm", 1.5),
+        ]:
+            ns = {"filename": fn, "oversample": 1.0}
+            exec(compile(vcode, "video_at_block.py", "exec"), ns)
+            self.assertEqual(ns["oversample"], expected, "Unexpected oversample for %s" % fn)
 
     def test_patched_audio_js_video_behavior(self):
         harness = r"""
@@ -1630,6 +1693,51 @@ sandbox.renpyAudio.disconnectFilter = () => {};
         self.assertGreater(by_path["game/fonts/Subset.ttf"]["gb2312_missing"], 0)
         self.assertEqual(report["image_font_files"], ["game/fonts/juliamo_mask.fnt"])
         self.assertEqual(report["image_font_registrations"], ["game/script.rpy"])
+
+    def test_scan_games_detects_non_numeric_at_media(self):
+        import zlib
+
+        spec = importlib.util.spec_from_file_location(
+            "scan_games", os.path.join(REPO_ROOT, "scripts", "scan-games.py")
+        )
+        scan_games = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scan_games)
+
+        # Build a minimal valid RPA-3.0 containing both legacy '@2x~ipad' and valid '@2' images
+        key = 0x12345678
+        dummy = b"\x89PNG\r\n\x1a\n"
+        rpa_header_placeholder = b"RPA-3.0 0000000000000000 12345678\n"
+        off1 = len(rpa_header_placeholder)
+        off2 = off1 + len(dummy)
+        idx_off = off2 + len(dummy)
+        rpa_index = {
+            "images/AppIcon-iPad72x72@2x~ipad.png": [(off1 ^ key, len(dummy) ^ key, b"")],
+            "images/ui/btn@2.png": [(off2 ^ key, len(dummy) ^ key, b"")],
+        }
+        rpa_bytes = (
+            ("RPA-3.0 %016x %08x\n" % (idx_off, key)).encode("ascii")
+            + dummy
+            + dummy
+            + zlib.compress(pickle.dumps(rpa_index, protocol=2))
+        )
+
+        pkg_zip = os.path.join(self.tmpdir, "sample_at_media.zip")
+        with zipfile.ZipFile(pkg_zip, "w") as zf:
+            zf.writestr("game/images/artist@studio/cg.png", dummy)
+            zf.writestr("game/images/hud/icon@1.5.png", dummy)
+            zf.writestr("game/movies/ed@legacy.webm", b"\x1a\x45\xdf\xa3")
+            zf.writestr("game/movies/op@2.webm", b"\x1a\x45\xdf\xa3")
+            zf.writestr("game/image.rpa", rpa_bytes)
+
+        report = scan_games.scan_zip(pkg_zip)
+        self.assertEqual(
+            report["non_numeric_at_media"],
+            [
+                "game/image.rpa:images/AppIcon-iPad72x72@2x~ipad.png",
+                "game/images/artist@studio/cg.png",
+                "game/movies/ed@legacy.webm",
+            ],
+        )
 
 
 class TestImageHeaderSizeAndStartupOptimizations(unittest.TestCase):

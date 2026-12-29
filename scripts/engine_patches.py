@@ -629,6 +629,68 @@ def patch_script_py(text, is_renpy8):
     return text
 
 
+def patch_im_py(text, is_renpy8):
+    """Ignore unknown non-numeric '@' filename modifiers instead of crashing legacy games."""
+    if is_renpy8:
+        old = """        if "@" in filename:
+            base = filename.rpartition(".")[0]
+            extras = base.rpartition("@")[2].partition("/")[0].split(",")
+
+            for i in extras:
+                try:
+                    oversample = float(i)
+                    properties.setdefault("oversample", oversample)
+                except Exception:
+                    raise Exception(f"Unknown image modifier {i!r} in {filename!r}.")"""
+        new = """        if "@" in filename:
+            base = filename.rpartition(".")[0]
+            extras = base.rpartition("@")[2].partition("/")[0].split(",")
+
+            for i in extras:
+                try:
+                    oversample = float(i)
+                    properties.setdefault("oversample", oversample)
+                except Exception:
+                    pass"""
+    else:
+        old = """        if "@" in filename:
+            base = filename.rpartition(".")[0]
+            extras = base.rpartition("@")[2].partition("/")[0].split(",")
+
+            for i in extras:
+                try:
+                    oversample = float(i)
+                    properties.setdefault('oversample', oversample)
+                except Exception:
+                    raise Exception("Unknown image modifier %r in %r." % (i, filename))"""
+        new = """        if "@" in filename:
+            base = filename.rpartition(".")[0]
+            extras = base.rpartition("@")[2].partition("/")[0].split(",")
+
+            for i in extras:
+                try:
+                    oversample = float(i)
+                    properties.setdefault('oversample', oversample)
+                except Exception:
+                    pass"""
+    return _replace_once(text, old, new, "im.py%d unknown image modifier" % (8 if is_renpy8 else 7))
+
+
+def patch_video_py(text):
+    """Ignore unknown non-numeric '@' movie filename modifiers instead of crashing."""
+    old = """            for i in extras:
+                try:
+                    oversample = float(i)
+                except Exception:
+                    raise Exception("Unknown movie modifier %r in %r." % (i, filename))"""
+    new = """            for i in extras:
+                try:
+                    oversample = float(i)
+                except Exception:
+                    pass"""
+    return _replace_once(text, old, new, "video.py8 unknown movie modifier")
+
+
 def apply_engine_patches(entries, is_renpy8):
     """Apply all deterministic compatibility patches to an engine zip entries dict (rel -> bytes)."""
     targets = {
@@ -636,7 +698,10 @@ def apply_engine_patches(entries, is_renpy8):
         "renpy/audio/webaudio.py": patch_webaudio_py,
         "renpy/common/00keymap.rpy": patch_keymap_rpy,
         "renpy/script.py": lambda t: patch_script_py(t, is_renpy8),
+        "renpy/display/im.py": lambda t: patch_im_py(t, is_renpy8),
     }
+    if is_renpy8:
+        targets["renpy/display/video.py"] = patch_video_py
     for rel, fn in targets.items():
         if rel not in entries:
             raise RuntimeError("Missing expected upstream file %s in engine zip" % rel)
