@@ -41,9 +41,56 @@ _startup_yield_last = [0.0]
 _startup_yield_busy = [False]
 _startup_yield_tool_id = [None]
 _startup_yield_calls = [0]
+_startup_yield_restores = []
 _last_browser_sleep_at = [0.0]
 _suppress_redundant_sleep0 = [False]
 _orig_em_sleep = [None]
+
+
+def _nfc_lower(s):
+    low = s.lower()
+    if not low:
+        return low
+    try:
+        low.encode("ascii")
+        return low
+    except UnicodeError:
+        if not IS_PY3 and isinstance(low, bytes):
+            low = low.decode("utf-8", "replace")
+        return unicodedata.normalize("NFC", low)
+
+
+def _install_startup_yield_hook(obj, attr, stride=1):
+    if isinstance(obj, type):
+        raw = obj.__dict__.get(attr)
+        if raw is None or not callable(raw) or getattr(raw, "_retrom_yield_hook", False):
+            return False
+        orig = raw
+    else:
+        orig = getattr(obj, attr, None)
+        if orig is None or not callable(orig) or getattr(orig, "_retrom_yield_hook", False):
+            return False
+    mask = int(stride) - 1
+    counter = [0]
+
+    def _wrapped(*args, **kwargs):
+        if _startup_yield_active[0]:
+            if mask <= 0:
+                _maybe_startup_yield()
+            else:
+                c = counter[0] + 1
+                counter[0] = c
+                if (c & mask) == 0:
+                    _maybe_startup_yield()
+        return orig(*args, **kwargs)
+
+    _wrapped._retrom_yield_hook = True
+    try:
+        setattr(obj, attr, _wrapped)
+        _startup_yield_restores.append((obj, attr, orig))
+        return True
+    except Exception:
+        return False
 
 
 def _retrom_noop_method(self, *args, **kwargs):
@@ -121,6 +168,12 @@ def _start_startup_yielder():
 
 def _stop_startup_yielder():
     _startup_yield_active[0] = False
+    while _startup_yield_restores:
+        obj, attr, orig = _startup_yield_restores.pop()
+        try:
+            setattr(obj, attr, orig)
+        except Exception:
+            pass
     tid = _startup_yield_tool_id[0]
     if tid is not None:
         _startup_yield_tool_id[0] = None
@@ -290,13 +343,15 @@ def _init_manifest():
         os.makedirs("/game")
     except OSError:
         pass
-    for entry in entries:
+    for idx, entry in enumerate(entries):
+        if (idx & 511) == 0:
+            _maybe_startup_yield()
         p = entry["path"].lstrip("/")
         if _should_skip_manifest_path(p):
             continue
         sz = int(entry["size"])
         _manifest_files[p] = sz
-        _manifest_lower[unicodedata.normalize("NFC", p.lower())] = p
+        _manifest_lower[_nfc_lower(p)] = p
         if p.lower().startswith("game/"):
             sub = p[5:]
             _game_files_list.append(sub)
@@ -602,7 +657,9 @@ def _install_loader_hooks():
             yield item
         norm = os.path.abspath(path).rstrip("/")
         if norm == "/game":
-            for sub in _game_files_list:
+            for idx, sub in enumerate(_game_files_list):
+                if (idx & 511) == 0:
+                    _maybe_startup_yield()
                 if sub not in seen:
                     seen.add(sub)
                     yield sub
@@ -697,6 +754,7 @@ def _install_loader_hooks():
                     rel = _resolve_game_rel(prefix + ext)
                     if rel is None:
                         continue
+                    _maybe_startup_yield()
                     f = _RangeFile(rel, _manifest_files[rel])
                     with f:
                         file_header = f.read(max(max_header_length, 40))
@@ -713,8 +771,10 @@ def _install_loader_hooks():
                             if handled:
                                 break
 
-            for _dir, fn in loader.listdirfiles():
-                loader.lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+            for idx, (_dir, fn) in enumerate(loader.listdirfiles()):
+                if (idx & 511) == 0:
+                    _maybe_startup_yield()
+                loader.lower_map[_nfc_lower(fn)] = fn
 
     loader.index_archives = _retrom_index_archives
 
@@ -863,28 +923,59 @@ def _install_loader_hooks():
     except Exception:
         pass
 
-    # On Python 2.7 (no sys.monitoring), yield cooperatively at coarse init & ATL boundaries
+    # On Python 2.7 (no sys.monitoring), install temporary startup cooperative yield hooks
+    # across init execution, AST stepping, image/screen preparation, ATL compile, and
+    # interface initialization. All hooks are restored in _stop_startup_yielder() on the
+    # first rendered frame so gameplay incurs zero overhead.
     if not IS_PY3:
         try:
             import renpy.ast as rpy_ast
-            orig_init_exec = getattr(rpy_ast.Init, "execute", None)
-            if orig_init_exec is not None and not getattr(orig_init_exec, "_retrom_yield_hook", False):
-                def _retrom_init_execute(self, *args, **kwargs):
-                    _maybe_startup_yield()
-                    return orig_init_exec(self, *args, **kwargs)
-                _retrom_init_execute._retrom_yield_hook = True
-                rpy_ast.Init.execute = _retrom_init_execute
+            _install_startup_yield_hook(rpy_ast.UserStatement, "execute_init", stride=128)
+        except Exception:
+            pass
+        try:
+            import renpy.execution as rpy_exec
+            _install_startup_yield_hook(rpy_exec.Context, "run", stride=1)
+        except Exception:
+            pass
+        try:
+            _install_startup_yield_hook(renpy, "plog", stride=32)
+        except Exception:
+            pass
+        try:
+            import renpy.display.image as rpy_img
+            _install_startup_yield_hook(rpy_img, "image", stride=16)
+        except Exception:
+            pass
+        try:
+            import renpy.exports as rpy_exp
+            _install_startup_yield_hook(rpy_exp, "image", stride=16)
+        except Exception:
+            pass
+        try:
+            import renpy.sl2.slast as rpy_slast
+            _install_startup_yield_hook(rpy_slast.SLScreen, "analyze_screen", stride=1)
+            _install_startup_yield_hook(rpy_slast.SLScreen, "prepare_screen", stride=1)
         except Exception:
             pass
         try:
             import renpy.atl as rpy_atl
-            orig_atl_compile = getattr(rpy_atl.RawBlock, "compile", None)
-            if orig_atl_compile is not None and not getattr(orig_atl_compile, "_retrom_yield_hook", False):
-                def _retrom_atl_compile(self, *args, **kwargs):
-                    _maybe_startup_yield()
-                    return orig_atl_compile(self, *args, **kwargs)
-                _retrom_atl_compile._retrom_yield_hook = True
-                rpy_atl.RawBlock.compile = _retrom_atl_compile
+            _install_startup_yield_hook(rpy_atl.RawBlock, "compile", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.audio.audio as rpy_audio_mod
+            _install_startup_yield_hook(rpy_audio_mod, "init", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.display.core as rpy_dcore_mod
+            _install_startup_yield_hook(rpy_dcore_mod.Interface, "set_mode", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.text.font as rpy_font_mod
+            _install_startup_yield_hook(rpy_font_mod, "load_fonts", stride=1)
         except Exception:
             pass
 
@@ -930,6 +1021,8 @@ def _install_loader_hooks():
         str_types = (str, bytes) if IS_PY3 else (basestring,)
         if isinstance(file_obj, str_types):
             p = file_obj.decode("utf-8", "replace") if (IS_PY3 and isinstance(file_obj, bytes)) else file_obj
+            if p.startswith("url:"):
+                return file_obj
             if os.path.exists(p):
                 return file_obj
             rel = _resolve_game_rel(p[6:] if p[:6].lower() == "/game/" else p)
@@ -970,32 +1063,83 @@ def _install_loader_hooks():
         fn_low = name_str.lstrip("/").lower()
         return _register_staged_media(out, len(data), key=key, fn_low=fn_low)
 
+    _movie_channels = set()
+    _derived_video_keys = set()
+    _pending_video_fetches = {}
+    if emscripten is not None:
+        try:
+            _dk_raw = _js_str(
+                "(typeof window.__retromGetDerivedVideoKeys === 'function' && window.__retromGetDerivedVideoKeys()) || ''"
+            )
+            if _dk_raw:
+                for _dk in json.loads(_dk_raw):
+                    _derived_video_keys.add(_normalize_derived_video_key(_dk))
+        except Exception:
+            pass
+
+    def _is_movie_channel(channel):
+        try:
+            ch_num = int(channel)
+            if ch_num in _movie_channels:
+                return True
+        except Exception:
+            ch_num = channel
+        try:
+            import renpy.audio.audio as _ra
+            for _ch in getattr(_ra, "channels", {}).values():
+                if getattr(_ch, "_number", None) == ch_num and getattr(_ch, "movie", 0):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _skip_unsupported_video(channel, filename, args, kwargs):
+        name = args[0] if args else kwargs.get("name", filename)
+        try:
+            if emscripten is not None:
+                _js_run(
+                    "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
+                    % (int(channel), json.dumps(str(name)))
+                )
+        except Exception:
+            pass
+        try:
+            import renpy.audio.audio as _ra
+            for _ch in getattr(_ra, "channels", {}).values():
+                if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
+                    while name in _ch.loop:
+                        _ch.loop.remove(name)
+        except Exception:
+            pass
+
     def _wrap_audio_module():
         try:
             import renpy.audio.renpysound as rps
+            orig_set_video = getattr(rps, "set_video", None)
+            if orig_set_video is not None and not getattr(orig_set_video, "_retrom_tracked", False):
+                def _retrom_set_video(channel, video, *args, **kwargs):
+                    try:
+                        if video:
+                            _movie_channels.add(int(channel))
+                        else:
+                            _movie_channels.discard(int(channel))
+                    except Exception:
+                        pass
+                    return orig_set_video(channel, video, *args, **kwargs)
+                _retrom_set_video._retrom_tracked = True
+                rps.set_video = _retrom_set_video
             for fn_name in ("play", "queue"):
                 orig_fn = getattr(rps, fn_name, None)
                 if orig_fn is not None and not getattr(orig_fn, "_retrom_staged", False):
                     def _make_wrapper(orig):
                         def _wrapped(channel, file, *args, **kwargs):
                             if isinstance(file, _RetromUnsupportedVideo):
-                                name = args[0] if args else kwargs.get("name", file.filename)
-                                try:
-                                    if emscripten is not None:
-                                        _js_run(
-                                            "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
-                                            % (int(channel), json.dumps(str(name)))
-                                        )
-                                except Exception:
-                                    pass
-                                try:
-                                    import renpy.audio.audio as _ra
-                                    for _ch in getattr(_ra, "channels", {}).values():
-                                        if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
-                                            while name in _ch.loop:
-                                                _ch.loop.remove(name)
-                                except Exception:
-                                    pass
+                                _skip_unsupported_video(channel, file.filename, args, kwargs)
+                                return
+                            if isinstance(file, _RetromDerivedVideo):
+                                if _is_movie_channel(channel):
+                                    return orig(channel, file.url, *args, **kwargs)
+                                _skip_unsupported_video(channel, file.filename, args, kwargs)
                                 return
                             try:
                                 file = _stage_media_file(file)
@@ -1196,6 +1340,51 @@ def _install_loader_hooks():
                     if isinstance(fn, str_types):
                         fn_str = fn.decode("utf-8", "replace") if (IS_PY3 and isinstance(fn, bytes)) else fn
                         fn_low = fn_str.lstrip("/").lower()
+                        dkey = _match_derived_video_key(fn_str, _derived_video_keys) if _derived_video_keys else None
+                        if dkey is not None and emscripten is not None:
+                            if fn_low in _unsupported_video_names:
+                                return _RetromUnsupportedVideo(fn_str)
+                            failed = _js_int(
+                                "(typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromIsVideoFailed === 'function' && renpyAudio._retromIsVideoFailed(%s)) ? 1 : 0"
+                                % json.dumps(fn_str)
+                            )
+                            if failed:
+                                _unsupported_video_names.add(fn_low)
+                                return _RetromUnsupportedVideo(fn_str)
+                            pending_req = _pending_video_fetches.get(dkey)
+                            if pending_req is not None:
+                                st = _js_int("window.__retromPollDerivedVideo(%d)" % pending_req)
+                                if st == 0 and audio_not_ready is not None:
+                                    return audio_not_ready
+                                del _pending_video_fetches[dkey]
+                                if st == 1:
+                                    vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                    if vurl:
+                                        return _RetromDerivedVideo(fn_str, dkey, vurl)
+                                elif st < 0:
+                                    _unsupported_video_names.add(fn_low)
+                                    return _RetromUnsupportedVideo(fn_str)
+                            req_id = _js_int("window.__retromRequestDerivedVideo(%s)" % json.dumps(dkey))
+                            if req_id == 0:
+                                vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                if vurl:
+                                    return _RetromDerivedVideo(fn_str, dkey, vurl)
+                            elif req_id > 0:
+                                if audio_not_ready is not None:
+                                    _pending_video_fetches[dkey] = req_id
+                                    return audio_not_ready
+                                while True:
+                                    st = _js_int("window.__retromPollDerivedVideo(%d)" % req_id)
+                                    if st == 1:
+                                        vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                        if vurl:
+                                            return _RetromDerivedVideo(fn_str, dkey, vurl)
+                                        break
+                                    if st < 0:
+                                        break
+                                    emscripten.sleep(1)
+                            _unsupported_video_names.add(fn_low)
+                            return _RetromUnsupportedVideo(fn_str)
                         if fn_low.endswith(_VIDEO_PRECHECK_EXTS):
                             if fn_low in _unsupported_video_names:
                                 return _RetromUnsupportedVideo(fn_str)
@@ -2956,6 +3145,45 @@ class _RetromUnsupportedVideo(object):
         pass
 
 
+class _RetromDerivedVideo(object):
+    def __init__(self, filename, key, url):
+        self.name = filename
+        self.filename = filename
+        self.key = key
+        self.url = url
+
+    def close(self):
+        pass
+
+
+def _normalize_derived_video_key(raw):
+    if IS_PY3 and isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    elif not IS_PY3 and isinstance(raw, str):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = raw
+    text = text.replace("\\", "/").lstrip("/")
+    return unicodedata.normalize("NFC", _TEXT_TYPE(text)).lower()
+
+
+def _match_derived_video_key(filename, keys):
+    if not keys:
+        return None
+    norm = _normalize_derived_video_key(filename)
+    if not norm:
+        return None
+    if not norm.startswith("audio/"):
+        audio_cand = "audio/" + norm
+        if audio_cand in keys:
+            return audio_cand
+    if norm in keys:
+        return norm
+    if norm.startswith("game/") and norm[5:] in keys:
+        return norm[5:]
+    return None
+
+
 def _is_browser_unsupported_video_header(hdr):
     if not hdr:
         return False
@@ -3018,7 +3246,25 @@ def main():
     _hooks_installed = [False]
 
     def _retrom_import_all():
-        _orig_import_all()
+        if not IS_PY3 and _startup_yield_active[0]:
+            import __builtin__ as _bi
+            orig_import = _bi.__import__
+            imp_count = [0]
+
+            def _yielding_import(*args, **kwargs):
+                c = imp_count[0] + 1
+                imp_count[0] = c
+                if (c & 3) == 0:
+                    _maybe_startup_yield()
+                return orig_import(*args, **kwargs)
+
+            _bi.__import__ = _yielding_import
+            try:
+                _orig_import_all()
+            finally:
+                _bi.__import__ = orig_import
+        else:
+            _orig_import_all()
         if not _hooks_installed[0]:
             _hooks_installed[0] = True
             _install_loader_hooks()

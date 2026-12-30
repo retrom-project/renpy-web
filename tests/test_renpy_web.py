@@ -224,6 +224,8 @@ class TestStartupCooperativeYielder(unittest.TestCase):
     def test_startup_yielder_helpers_are_picklable(self):
         for fn in (
             retrom_main._retrom_noop_method,
+            retrom_main._nfc_lower,
+            retrom_main._install_startup_yield_hook,
             retrom_main._install_emscripten_sleep_hook,
             retrom_main._maybe_startup_yield,
             retrom_main._note_startup_yielded,
@@ -233,6 +235,65 @@ class TestStartupCooperativeYielder(unittest.TestCase):
         ):
             blob = pickle.dumps(fn)
             self.assertIs(pickle.loads(blob), fn)
+
+    def test_startup_yield_hook_wraps_class_and_module_and_restores_on_stop(self):
+        sleeps = []
+        fake_clock = [0.0]
+
+        class FakeEmscripten(object):
+            def sleep(self, ms):
+                sleeps.append(ms)
+                fake_clock[0] += 0.002
+
+        class FakeContext(object):
+            def __init__(self):
+                self.ran = 0
+
+            def run(self, node):
+                self.ran += 1
+                fake_clock[0] += 0.050
+                return node
+
+        class FakeMod(object):
+            calls = 0
+
+        def fake_plog(level, msg):
+            FakeMod.calls += 1
+            fake_clock[0] += 0.030
+
+        FakeMod.plog = fake_plog
+        orig_ctx_run = FakeContext.__dict__["run"]
+        orig_em = retrom_main.emscripten
+        orig_mono = retrom_main._monotonic
+        retrom_main.emscripten = FakeEmscripten()
+        retrom_main._monotonic = lambda: fake_clock[0]
+        try:
+            retrom_main._stop_startup_yielder()
+            retrom_main._start_startup_yielder()
+            self.assertTrue(retrom_main._install_startup_yield_hook(FakeContext, "run", stride=1))
+            self.assertTrue(retrom_main._install_startup_yield_hook(FakeMod, "plog", stride=2))
+            self.assertIsNot(FakeContext.__dict__["run"], orig_ctx_run)
+            self.assertIsNot(FakeMod.plog, fake_plog)
+
+            ctx = FakeContext()
+            for i in range(4):
+                self.assertEqual(ctx.run(i), i)
+            for _ in range(6):
+                FakeMod.plog(1, "x")
+            self.assertEqual(ctx.ran, 4)
+            self.assertEqual(FakeMod.calls, 6)
+            self.assertEqual(len(sleeps), 3)
+
+            # Stopping restores every wrapped class method and module function cleanly
+            retrom_main._stop_startup_yielder()
+            self.assertIs(FakeContext.__dict__["run"], orig_ctx_run)
+            self.assertIs(FakeMod.plog, fake_plog)
+            self.assertEqual(retrom_main._nfc_lower("Game/Voice/A01.OGG"), "game/voice/a01.ogg")
+            self.assertEqual(retrom_main._nfc_lower("Game/Cafe\u0301.png"), "game/caf\u00e9.png")
+        finally:
+            retrom_main._stop_startup_yielder()
+            retrom_main.emscripten = orig_em
+            retrom_main._monotonic = orig_mono
 
     def test_web_skips_window_icon_and_stops_yielder_after_first_frame(self):
         self.assertIsNone(retrom_main._retrom_noop_method(object()))
@@ -2324,6 +2385,171 @@ class TestImageHeaderSizeAndStartupOptimizations(unittest.TestCase):
             retrom_main._manifest_files.update(saved_manifest)
             retrom_main._materialized.clear()
             retrom_main._materialized.update(saved_mat)
+
+
+class TestDerivedVideoPlayback(unittest.TestCase):
+    def test_key_normalization_and_matching(self):
+        keys = {"video/mv_011.avi", "audio/movies/intro.mkv", "video/caf\u00e9.avi"}
+        self.assertEqual(retrom_main._match_derived_video_key("video/MV_011.AVI", keys), "video/mv_011.avi")
+        self.assertEqual(retrom_main._match_derived_video_key("/game/video\\mv_011.avi", keys), "video/mv_011.avi")
+        self.assertEqual(retrom_main._match_derived_video_key("movies/intro.mkv", keys), "audio/movies/intro.mkv")
+        self.assertEqual(retrom_main._match_derived_video_key("video/cafe\u0301.avi", keys), "video/caf\u00e9.avi")
+        self.assertIsNone(retrom_main._match_derived_video_key("video/missing.avi", keys))
+        self.assertIsNone(retrom_main._match_derived_video_key("video/mv_011.avi", set()))
+
+    def test_derived_video_async_load_and_movie_channel_dispatch(self):
+        saved_em = retrom_main.emscripten
+        saved_mods = {}
+        mod_names = [
+            "renpy", "renpy.loader", "renpy.config", "renpy.game",
+            "renpy.audio", "renpy.audio.audio", "renpy.audio.renpysound",
+            "renpy.display", "renpy.display.core", "renpy.display.im",
+            "renpy.pygame", "renpy.pygame.iostream",
+            "renpy.script", "renpy.python",
+            "renpy.easy", "renpy.exports", "renpy.revertable",
+        ]
+        for mn in mod_names:
+            saved_mods[mn] = sys.modules.get(mn)
+        saved_init_th = retrom_main._init_texthook
+        try:
+            poll_state = [0]
+            played = []
+            skipped = []
+            orig_loads = []
+            not_ready = object()
+
+            class FakeEm(object):
+                def run_script_string(self, code):
+                    if "__retromGetDerivedVideoKeys" in code:
+                        return json.dumps(["video/mv_011.avi"])
+                    if "__retromGetDerivedVideoUrl" in code:
+                        return "url:blob:http://localhost/clip-1"
+                    return ""
+
+                def run_script_int(self, code):
+                    if "_retromIsVideoFailed" in code:
+                        return 0
+                    if "__retromRequestDerivedVideo" in code:
+                        return 7
+                    if "__retromPollDerivedVideo(7)" in code:
+                        return poll_state[0]
+                    return 0
+
+                def run_script(self, code):
+                    if "_retromSkipUnsupportedVideo" in code:
+                        skipped.append(code)
+
+                def sleep(self, ms):
+                    pass
+
+            renpy_mod = types.ModuleType("renpy")
+            loader_mod = types.ModuleType("renpy.loader")
+            loader_mod.archives = []
+            loader_mod.lower_map = {}
+            loader_mod.load_core = lambda name: None
+            loader_mod.loadable = lambda name, directory=None: False
+            loader_mod.listdirfiles = lambda common=True: []
+            loader_mod.load_from_filesystem = lambda name: None
+            loader_mod.load_from_archive = lambda name: None
+            loader_mod.file_open_callbacks = [loader_mod.load_from_filesystem, loader_mod.load_from_archive]
+            loader_mod.walkdir = lambda path, elide=None: iter(())
+            loader_mod.transfn = lambda name: (_ for _ in ()).throw(IOError(name))
+            config_mod = types.ModuleType("renpy.config")
+            config_mod.force_archives = False
+            config_mod.gamedir = "/game"
+            config_mod.commondir = "/renpy/common"
+            config_mod.archives = []
+            game_mod = types.ModuleType("renpy.game")
+            audio_pkg = types.ModuleType("renpy.audio")
+            audio_mod = types.ModuleType("renpy.audio.audio")
+            audio_mod.AudioNotReady = not_ready
+            audio_mod.channels = {}
+            audio_mod.load = lambda fn: orig_loads.append(fn) or "ORIG:" + fn
+            audio_mod.init = lambda: True
+            rps_mod = types.ModuleType("renpy.audio.renpysound")
+            rps_mod.set_video = lambda ch, vid, *a, **kw: None
+            rps_mod.play = lambda ch, f, *a, **kw: played.append(("play", ch, f, a))
+            rps_mod.queue = lambda ch, f, *a, **kw: played.append(("queue", ch, f, a))
+            display_mod = types.ModuleType("renpy.display")
+            dcore_mod = types.ModuleType("renpy.display.core")
+            dcore_mod.Interface = type("Interface", (object,), {})
+            im_mod = types.ModuleType("renpy.display.im")
+            pygame_mod = types.ModuleType("renpy.pygame")
+            iostream_mod = types.ModuleType("renpy.pygame.iostream")
+            iostream_mod.IOBuffer = lambda data, name=None: io.BytesIO(data)
+            script_mod = types.ModuleType("renpy.script")
+            script_mod.Script = type("Script", (object,), {"load_appropriate_file": lambda self, *a: None})
+            py_mod = types.ModuleType("renpy.python")
+            py_mod.py_compile = lambda *a, **kw: None
+            easy_mod = types.ModuleType("renpy.easy")
+            exports_mod = types.ModuleType("renpy.exports")
+            rev_mod = types.ModuleType("renpy.revertable")
+            rev_mod.RevertableObject = type("RevertableObject", (object,), {})
+
+            renpy_mod.loader = loader_mod
+            renpy_mod.config = config_mod
+            renpy_mod.game = game_mod
+            renpy_mod.audio = audio_pkg
+            audio_pkg.audio = audio_mod
+            audio_pkg.renpysound = rps_mod
+            renpy_mod.display = display_mod
+            display_mod.core = dcore_mod
+            display_mod.im = im_mod
+            renpy_mod.easy = easy_mod
+            renpy_mod.exports = exports_mod
+            renpy_mod.revertable = rev_mod
+
+            for name, mod in [
+                ("renpy", renpy_mod), ("renpy.loader", loader_mod),
+                ("renpy.config", config_mod), ("renpy.game", game_mod),
+                ("renpy.audio", audio_pkg), ("renpy.audio.audio", audio_mod),
+                ("renpy.audio.renpysound", rps_mod), ("renpy.display", display_mod),
+                ("renpy.display.core", dcore_mod), ("renpy.display.im", im_mod),
+                ("renpy.pygame", pygame_mod), ("renpy.pygame.iostream", iostream_mod),
+                ("renpy.script", script_mod), ("renpy.python", py_mod),
+                ("renpy.easy", easy_mod), ("renpy.exports", exports_mod),
+                ("renpy.revertable", rev_mod),
+            ]:
+                sys.modules[name] = mod
+
+            retrom_main.emscripten = FakeEm()
+            retrom_main._init_texthook = lambda: False
+            retrom_main._install_loader_hooks()
+
+            # 1. Initial load starts async Blob request and returns AudioNotReady
+            r1 = audio_mod.load("video/mv_011.avi")
+            self.assertIs(r1, not_ready)
+            # 2. Still pending -> returns AudioNotReady
+            r2 = audio_mod.load("video/mv_011.avi")
+            self.assertIs(r2, not_ready)
+            # 3. Materialized -> returns _RetromDerivedVideo carrying url:blob:...
+            poll_state[0] = 1
+            r3 = audio_mod.load("video/mv_011.avi")
+            self.assertIsInstance(r3, retrom_main._RetromDerivedVideo)
+            self.assertEqual(r3.url, "url:blob:http://localhost/clip-1")
+
+            # 4. On movie channel: passes url:blob:... straight to renpysound.play without MEMFS staging
+            rps_mod.set_video(3, 1, False)
+            rps_mod.play(3, r3, "video/mv_011.avi")
+            self.assertEqual(played, [("play", 3, "url:blob:http://localhost/clip-1", ("video/mv_011.avi",))])
+            self.assertEqual(skipped, [])
+
+            # 5. On non-movie audio channel: safely skips instead of throwing URL error in _audio.js
+            rps_mod.play(0, r3, "video/mv_011.avi")
+            self.assertEqual(len(played), 1)
+            self.assertEqual(len(skipped), 1)
+
+            # 6. Non-derived normal file falls through cleanly to original loader
+            r4 = audio_mod.load("bgm/theme.ogg")
+            self.assertEqual(r4, "ORIG:bgm/theme.ogg")
+        finally:
+            retrom_main.emscripten = saved_em
+            retrom_main._init_texthook = saved_init_th
+            for mn, old in saved_mods.items():
+                if old is None:
+                    sys.modules.pop(mn, None)
+                else:
+                    sys.modules[mn] = old
 
 
 if __name__ == "__main__":
