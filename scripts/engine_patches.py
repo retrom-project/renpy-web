@@ -626,7 +626,462 @@ def patch_script_py(text, is_renpy8):
     text = _replace_once(text, old_digest, new_digest, "script.py digest")
     text = _replace_once(text, old_cmp, new_cmp, "script.py digest compare")
     text = _replace_once(text, old_fallback, new_fallback, "script.py rpyc fallback")
+
+    # Skip eager boot-time compilation of all PyCode/PyExpr objects and full-script
+    # ATL analysis: PyCode.bytecode compiles lazily on first execution and
+    # ATLTransformBase analyzes/compiles lazily on first use.
+    if is_renpy8:
+        old_update = '''    def update_bytecode(self, expressions: renpy.parser.ExpressionsList | None = None):
+        """
+        Compiles the PyCode objects in self.all_pycode, updating the
+        cache. Clears out self.all_pycode.
+        """
+
+        if expressions is not None:
+            for expr, context in expressions:
+                if context == "unknown":
+                    mode = "eval"
+                else:
+                    mode = context
+
+                try:
+                    renpy.python.py_compile(expr, mode)
+                except SyntaxError as e:
+                    # Errors in other expressions are reported if and when the expression is evaluated.
+                    if context == "unknown" or not expr.strict:
+                        continue
+
+                    assert e.filename is not None
+                    assert e.lineno is not None
+                    pem = renpy.parser.ParseError(
+                        e.msg,
+                        e.filename,
+                        e.lineno,
+                        e.offset,
+                        e.text,
+                        e.end_lineno,
+                        e.end_offset,
+                    )
+
+                    renpy.parser.parse_errors.append(pem.message)
+
+        # Update all of the PyCode objects in the system with the loaded
+        # bytecode.
+
+        for i in self.all_pycode:
+            try:
+                i.bytecode = renpy.python.py_compile(
+                    i.source,
+                    i.mode,
+                    filename=i.filename,
+                    lineno=i.linenumber,
+                    py=i.py,
+                    hashcode=i.hashcode,
+                    column=i.col_offset,
+                )
+
+            except SyntaxError as e:
+                assert e.filename is not None
+                assert e.lineno is not None
+                pem = renpy.parser.ParseError(
+                    e.msg,
+                    e.filename,
+                    e.lineno,
+                    e.offset + i.col_offset,
+                    e.text,
+                    e.end_lineno,
+                    e.end_offset + i.col_offset,
+                )
+
+                renpy.parser.parse_errors.append(pem.message)
+
+        self.all_pycode = []'''
+        new_update = '''    def update_bytecode(self, expressions: renpy.parser.ExpressionsList | None = None):
+        """
+        Defer PyCode/PyExpr compilation until first execution (lazy PyCode.bytecode).
+        """
+
+        self.all_pycode = []'''
+        old_analyze = '''    def analyze(self):
+        """
+        Analyzes all statements that need analysis.
+        """
+
+        for i in self.need_analysis:
+            i.analyze()
+
+        self.need_analysis = []'''
+        new_analyze = '''    def analyze(self):
+        """
+        Defer ATL statement analysis until first use in ATLTransformBase.
+        """
+
+        self.need_analysis = []'''
+    else:
+        old_update = '''    def update_bytecode(self):
+        """
+        Compiles the PyCode objects in self.all_pycode, updating the
+        cache. Clears out self.all_pycode.
+        """
+
+        renpy.python.compile_warnings = [ ]
+
+        for i in self.all_pyexpr:
+            try:
+                renpy.python.py_compile(i, 'eval')
+            except Exception:
+                pass
+
+        self.all_pyexpr = [ ]
+
+        # Update all of the PyCode objects in the system with the loaded
+        # bytecode.
+
+        for i in self.all_pycode:
+
+            key = i.get_hash() + MAGIC
+
+            flags = renpy.python.file_compiler_flags.get(i.location[0], 0)
+            if flags:
+                if flags == __future__.division.compiler_flag:
+                    # avoid triggering a recompile
+                    key += b"_py3"
+                else:
+                    key += b"_flags" + str(flags).encode("utf-8")
+
+            warnings_key = ("warnings", key)
+
+            code = self.bytecode_oldcache.get(key, None)
+
+            if code is None:
+
+                self.bytecode_dirty = True
+
+                old_ei = renpy.game.exception_info
+                renpy.game.exception_info = "While compiling python block starting at line %d of %s." % (i.location[1], i.location[0])
+
+                try:
+
+                    if i.mode == 'exec':
+                        code = renpy.python.py_compile_exec_bytecode(i.source, filename=i.location[0], lineno=i.location[1], py=i.py)
+                    elif i.mode == 'hide':
+                        code = renpy.python.py_compile_hide_bytecode(i.source, filename=i.location[0], lineno=i.location[1], py=i.py)
+                    elif i.mode == 'eval':
+                        code = renpy.python.py_compile_eval_bytecode(i.source, filename=i.location[0], lineno=i.location[1], py=i.py)
+
+                except SyntaxError as e:
+
+                    text = e.text
+
+                    if text is None:
+                        text = ''
+
+                    pem = renpy.parser.ParseError(
+                        filename=e.filename,
+                        number=e.lineno,
+                        msg=e.msg,
+                        line=text,
+                        pos=e.offset)
+
+                    renpy.parser.parse_errors.append(pem.message)
+
+                    continue
+
+                renpy.game.exception_info = old_ei
+
+                if renpy.python.compile_warnings:
+                    self.bytecode_newcache[warnings_key] = renpy.python.compile_warnings
+                    renpy.python.compile_warnings = [ ]
+
+            else:
+
+                if warnings_key in self.bytecode_oldcache:
+                    self.bytecode_newcache[warnings_key] = self.bytecode_oldcache[warnings_key]
+
+            self.bytecode_newcache[key] = code
+            i.bytecode = marshal.loads(code) # type: ignore
+
+        self.all_pycode = [ ]'''
+        new_update = '''    def update_bytecode(self):
+        """
+        Defer PyCode/PyExpr compilation until first execution (lazy PyCode.bytecode).
+        """
+
+        renpy.python.compile_warnings = [ ]
+        self.all_pyexpr = [ ]
+        self.all_pycode = [ ]'''
+        old_analyze = '''    def analyze(self):
+        """
+        Analyzes all statements that need analysis.
+        """
+
+        for i in self.need_analysis:
+            i.analyze()
+
+        self.need_analysis = [ ]'''
+        new_analyze = '''    def analyze(self):
+        """
+        Defer ATL statement analysis until first use in ATLTransformBase.
+        """
+
+        self.need_analysis = [ ]'''
+
+    text = _replace_once(text, old_update, new_update, "script.py lazy update_bytecode")
+    text = _replace_once(text, old_analyze, new_analyze, "script.py lazy analyze")
     return text
+
+
+def patch_ast_py(text, is_renpy8):
+    """Compile PyCode.bytecode lazily on first execution instead of eagerly at boot."""
+    if is_renpy8:
+        old_cls = """    mode: Literal["eval", "exec", "hide"] = "eval"
+    bytecode: bytes | None
+    py: int = 3
+    hashcode: int"""
+        new_cls = """    mode: Literal["eval", "exec", "hide"] = "eval"
+    _bytecode: Any = None
+    py: int = 3
+    hashcode: int
+
+    @property
+    def bytecode(self):
+        bc = self._bytecode
+        if bc is not None:
+            return bc
+        src = self.source
+        if src is None:
+            return None
+        bc = renpy.python.py_compile(
+            src,
+            self.mode,
+            filename=self.filename,
+            lineno=self.linenumber,
+            py=self.py,
+            hashcode=self.hashcode,
+            column=self.col_offset,
+            cache=False,
+        )
+        self._bytecode = bc
+        return bc
+
+    @bytecode.setter
+    def bytecode(self, value):
+        self._bytecode = value"""
+        text = _replace_once(text, old_cls, new_cls, "ast.py8 PyCode lazy bytecode")
+        text = _replace_once(
+            text,
+            "        self.hashcode = hashcode\n        self.bytecode = None",
+            "        self.hashcode = hashcode\n        self._bytecode = None",
+            "ast.py8 PyCode.__setstate__ _bytecode",
+        )
+        text = _replace_once(
+            text,
+            "        # This will be initialized later on, after we are serialized.\n        self.bytecode = None",
+            "        # This will be initialized lazily on first execution.\n        self._bytecode = None",
+            "ast.py8 PyCode.__init__ _bytecode",
+        )
+    else:
+        old_slots = """    __slots__ = [
+        'source',
+        'location',
+        'mode',
+        'bytecode',
+        'hash',
+        'py',
+        ]"""
+        new_slots = """    __slots__ = [
+        'source',
+        'location',
+        'mode',
+        '_bytecode',
+        'hash',
+        'py',
+        ]
+
+    @property
+    def bytecode(self):
+        bc = self._bytecode
+        if bc is not None:
+            return bc
+        src = self.source
+        if src is None:
+            return None
+        if self.mode == 'eval' and hasattr(src, 'strip'):
+            src = src.strip()
+        old_ei = renpy.game.exception_info
+        renpy.game.exception_info = "While compiling python block starting at line %d of %s." % (self.location[1], self.location[0])
+        try:
+            bc = renpy.python.py_compile(src, self.mode, filename=self.location[0], lineno=self.location[1], cache=False, py=self.py)
+        finally:
+            renpy.game.exception_info = old_ei
+        self._bytecode = bc
+        return bc
+
+    @bytecode.setter
+    def bytecode(self, value):
+        self._bytecode = value"""
+        text = _replace_once(text, old_slots, new_slots, "ast.py7 PyCode lazy bytecode")
+        text = _replace_once(
+            text,
+            "            (_, self.source, self.location, self.mode, self.py) = state\n\n        self.bytecode = None",
+            "            (_, self.source, self.location, self.mode, self.py) = state\n\n        self._bytecode = None",
+            "ast.py7 PyCode.__setstate__ _bytecode",
+        )
+        text = _replace_once(
+            text,
+            "        # This will be initialized later on, after we are serialized.\n        self.bytecode = None",
+            "        # This will be initialized lazily on first execution.\n        self._bytecode = None",
+            "ast.py7 PyCode.__init__ _bytecode",
+        )
+    return text
+
+
+def patch_atl_py(text, is_renpy8):
+    """Defer ATL analysis and constant-block compilation until first transform use."""
+    if is_renpy8:
+        old_compile_all = '''def compile_all():
+    """
+    Called after the init phase is finished and transforms are compiled,
+    to compile all constant transforms.
+    """
+
+    global compile_queue
+
+    for i in compile_queue:
+        if i.atl.constant == GLOBAL_CONST:
+            i.compile()
+
+    compile_queue = []'''
+        new_compile_all = '''def compile_all():
+    """
+    Defer constant ATL transform compilation until first use.
+    """
+
+    global compile_queue
+
+    compile_queue = []'''
+        old_init = """        if renpy.game.context().init_phase:
+            compile_queue.append(self)"""
+        new_init = """        if atl is not None and getattr(atl, "_retrom_analyze_params", None) is None:
+            atl._retrom_analyze_params = parameters"""
+        old_take = """        if t.atl.constant != GLOBAL_CONST:
+            block = self.get_block()"""
+        new_take = """        if t.atl.constant is None:
+            t.atl.analyze(getattr(t.atl, "_retrom_analyze_params", t.parameters))
+        if t.atl.constant != GLOBAL_CONST:
+            block = self.get_block()"""
+        old_compile = """    def compile(self):
+        \"\"\"
+        Compiles the ATL code into a block. As necessary, updates the
+        properties.
+        \"\"\"
+
+        constant = self.atl.constant == GLOBAL_CONST"""
+        new_compile = """    def compile(self):
+        \"\"\"
+        Compiles the ATL code into a block. As necessary, updates the
+        properties.
+        \"\"\"
+
+        if self.atl.constant is None:
+            self.atl.analyze(getattr(self.atl, "_retrom_analyze_params", self.parameters))
+
+        constant = self.atl.constant == GLOBAL_CONST"""
+    else:
+        old_compile_all = '''def compile_all():
+    """
+    Called after the init phase is finished and transforms are compiled,
+    to compile all constant transforms.
+    """
+
+    global compile_queue
+
+    for i in compile_queue:
+
+        if i.atl.constant == GLOBAL_CONST:
+            i.compile()
+
+    compile_queue = [ ]'''
+        new_compile_all = '''def compile_all():
+    """
+    Defer constant ATL transform compilation until first use.
+    """
+
+    global compile_queue
+
+    compile_queue = [ ]'''
+        old_init = """        if renpy.game.context().init_phase:
+            compile_queue.append(self)"""
+        new_init = """        if atl is not None and getattr(atl, "_retrom_analyze_params", None) is None:
+            atl._retrom_analyze_params = parameters"""
+        old_take = """        if t.atl.constant != GLOBAL_CONST:
+
+            block = self.get_block()"""
+        new_take = """        if t.atl.constant is None:
+            t.atl.analyze(getattr(t.atl, "_retrom_analyze_params", t.parameters))
+
+        if t.atl.constant != GLOBAL_CONST:
+
+            block = self.get_block()"""
+        old_compile = """    def compile(self): # @ReservedAssignment
+        \"\"\"
+        Compiles the ATL code into a block. As necessary, updates the
+        properties.
+        \"\"\"
+
+        constant = (self.atl.constant == GLOBAL_CONST)"""
+        new_compile = """    def compile(self): # @ReservedAssignment
+        \"\"\"
+        Compiles the ATL code into a block. As necessary, updates the
+        properties.
+        \"\"\"
+
+        if self.atl.constant is None:
+            self.atl.analyze(getattr(self.atl, "_retrom_analyze_params", self.parameters))
+
+        constant = (self.atl.constant == GLOBAL_CONST)"""
+
+    text = _replace_once(text, old_compile_all, new_compile_all, "atl.py lazy compile_all")
+    text = _replace_once(text, old_init, new_init, "atl.py ATLTransformBase.__init__")
+    text = _replace_once(text, old_take, new_take, "atl.py take_execution_state lazy analyze")
+    text = _replace_once(text, old_compile, new_compile, "atl.py ATLTransformBase.compile lazy analyze")
+    return text
+
+
+def patch_main_py(text, is_renpy8):
+    """Skip writing ephemeral MEMFS .rpyb cache files discarded on browser reload."""
+    if is_renpy8:
+        old = '''    if not restart:
+        renpy.sl2.slast.save_cache()
+        log_clock("Save screen analysis")
+
+        renpy.pyanalysis.save_cache()
+        log_clock("Save pyanalysis")
+
+        renpy.python.compile_cache.save()
+        log_clock("Save bytecode")'''
+        new = '''    # Ephemeral browser MEMFS caches are discarded on reload; skip writing them.'''
+    else:
+        old = '''    if not restart:
+        renpy.sl2.slast.save_cache()
+        log_clock("Save screen analysis")
+
+    # Prepare the screens.
+    renpy.display.screen.prepare_screens()
+
+    log_clock("Prepare screens")
+
+    if not restart:
+        renpy.pyanalysis.save_cache()
+        log_clock("Save pyanalysis.")
+
+        renpy.game.script.save_bytecode()
+        log_clock("Save bytecode.")'''
+        new = '''    # Prepare the screens.
+    renpy.display.screen.prepare_screens()
+
+    log_clock("Prepare screens")'''
+    return _replace_once(text, old, new, "main.py%d skip ephemeral cache writes" % (8 if is_renpy8 else 7))
 
 
 def patch_im_py(text, is_renpy8):
@@ -697,6 +1152,9 @@ def apply_engine_patches(entries, is_renpy8):
         "renpy/common/_audio.js": lambda t: patch_audio_js(t, is_renpy8),
         "renpy/audio/webaudio.py": patch_webaudio_py,
         "renpy/common/00keymap.rpy": patch_keymap_rpy,
+        "renpy/ast.py": lambda t: patch_ast_py(t, is_renpy8),
+        "renpy/atl.py": lambda t: patch_atl_py(t, is_renpy8),
+        "renpy/main.py": lambda t: patch_main_py(t, is_renpy8),
         "renpy/script.py": lambda t: patch_script_py(t, is_renpy8),
         "renpy/display/im.py": lambda t: patch_im_py(t, is_renpy8),
     }
