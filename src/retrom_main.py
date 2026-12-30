@@ -930,6 +930,8 @@ def _install_loader_hooks():
         str_types = (str, bytes) if IS_PY3 else (basestring,)
         if isinstance(file_obj, str_types):
             p = file_obj.decode("utf-8", "replace") if (IS_PY3 and isinstance(file_obj, bytes)) else file_obj
+            if p.startswith("url:"):
+                return file_obj
             if os.path.exists(p):
                 return file_obj
             rel = _resolve_game_rel(p[6:] if p[:6].lower() == "/game/" else p)
@@ -970,32 +972,83 @@ def _install_loader_hooks():
         fn_low = name_str.lstrip("/").lower()
         return _register_staged_media(out, len(data), key=key, fn_low=fn_low)
 
+    _movie_channels = set()
+    _derived_video_keys = set()
+    _pending_video_fetches = {}
+    if emscripten is not None:
+        try:
+            _dk_raw = _js_str(
+                "(typeof window.__retromGetDerivedVideoKeys === 'function' && window.__retromGetDerivedVideoKeys()) || ''"
+            )
+            if _dk_raw:
+                for _dk in json.loads(_dk_raw):
+                    _derived_video_keys.add(_normalize_derived_video_key(_dk))
+        except Exception:
+            pass
+
+    def _is_movie_channel(channel):
+        try:
+            ch_num = int(channel)
+            if ch_num in _movie_channels:
+                return True
+        except Exception:
+            ch_num = channel
+        try:
+            import renpy.audio.audio as _ra
+            for _ch in getattr(_ra, "channels", {}).values():
+                if getattr(_ch, "_number", None) == ch_num and getattr(_ch, "movie", 0):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _skip_unsupported_video(channel, filename, args, kwargs):
+        name = args[0] if args else kwargs.get("name", filename)
+        try:
+            if emscripten is not None:
+                _js_run(
+                    "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
+                    % (int(channel), json.dumps(str(name)))
+                )
+        except Exception:
+            pass
+        try:
+            import renpy.audio.audio as _ra
+            for _ch in getattr(_ra, "channels", {}).values():
+                if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
+                    while name in _ch.loop:
+                        _ch.loop.remove(name)
+        except Exception:
+            pass
+
     def _wrap_audio_module():
         try:
             import renpy.audio.renpysound as rps
+            orig_set_video = getattr(rps, "set_video", None)
+            if orig_set_video is not None and not getattr(orig_set_video, "_retrom_tracked", False):
+                def _retrom_set_video(channel, video, *args, **kwargs):
+                    try:
+                        if video:
+                            _movie_channels.add(int(channel))
+                        else:
+                            _movie_channels.discard(int(channel))
+                    except Exception:
+                        pass
+                    return orig_set_video(channel, video, *args, **kwargs)
+                _retrom_set_video._retrom_tracked = True
+                rps.set_video = _retrom_set_video
             for fn_name in ("play", "queue"):
                 orig_fn = getattr(rps, fn_name, None)
                 if orig_fn is not None and not getattr(orig_fn, "_retrom_staged", False):
                     def _make_wrapper(orig):
                         def _wrapped(channel, file, *args, **kwargs):
                             if isinstance(file, _RetromUnsupportedVideo):
-                                name = args[0] if args else kwargs.get("name", file.filename)
-                                try:
-                                    if emscripten is not None:
-                                        _js_run(
-                                            "if (typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromSkipUnsupportedVideo === 'function') renpyAudio._retromSkipUnsupportedVideo(%d, %s);"
-                                            % (int(channel), json.dumps(str(name)))
-                                        )
-                                except Exception:
-                                    pass
-                                try:
-                                    import renpy.audio.audio as _ra
-                                    for _ch in getattr(_ra, "channels", {}).values():
-                                        if getattr(_ch, "_number", None) == channel and len(getattr(_ch, "loop", ())) > 1:
-                                            while name in _ch.loop:
-                                                _ch.loop.remove(name)
-                                except Exception:
-                                    pass
+                                _skip_unsupported_video(channel, file.filename, args, kwargs)
+                                return
+                            if isinstance(file, _RetromDerivedVideo):
+                                if _is_movie_channel(channel):
+                                    return orig(channel, file.url, *args, **kwargs)
+                                _skip_unsupported_video(channel, file.filename, args, kwargs)
                                 return
                             try:
                                 file = _stage_media_file(file)
@@ -1196,6 +1249,51 @@ def _install_loader_hooks():
                     if isinstance(fn, str_types):
                         fn_str = fn.decode("utf-8", "replace") if (IS_PY3 and isinstance(fn, bytes)) else fn
                         fn_low = fn_str.lstrip("/").lower()
+                        dkey = _match_derived_video_key(fn_str, _derived_video_keys) if _derived_video_keys else None
+                        if dkey is not None and emscripten is not None:
+                            if fn_low in _unsupported_video_names:
+                                return _RetromUnsupportedVideo(fn_str)
+                            failed = _js_int(
+                                "(typeof renpyAudio !== 'undefined' && typeof renpyAudio._retromIsVideoFailed === 'function' && renpyAudio._retromIsVideoFailed(%s)) ? 1 : 0"
+                                % json.dumps(fn_str)
+                            )
+                            if failed:
+                                _unsupported_video_names.add(fn_low)
+                                return _RetromUnsupportedVideo(fn_str)
+                            pending_req = _pending_video_fetches.get(dkey)
+                            if pending_req is not None:
+                                st = _js_int("window.__retromPollDerivedVideo(%d)" % pending_req)
+                                if st == 0 and audio_not_ready is not None:
+                                    return audio_not_ready
+                                del _pending_video_fetches[dkey]
+                                if st == 1:
+                                    vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                    if vurl:
+                                        return _RetromDerivedVideo(fn_str, dkey, vurl)
+                                elif st < 0:
+                                    _unsupported_video_names.add(fn_low)
+                                    return _RetromUnsupportedVideo(fn_str)
+                            req_id = _js_int("window.__retromRequestDerivedVideo(%s)" % json.dumps(dkey))
+                            if req_id == 0:
+                                vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                if vurl:
+                                    return _RetromDerivedVideo(fn_str, dkey, vurl)
+                            elif req_id > 0:
+                                if audio_not_ready is not None:
+                                    _pending_video_fetches[dkey] = req_id
+                                    return audio_not_ready
+                                while True:
+                                    st = _js_int("window.__retromPollDerivedVideo(%d)" % req_id)
+                                    if st == 1:
+                                        vurl = _js_str("window.__retromGetDerivedVideoUrl(%s)" % json.dumps(dkey))
+                                        if vurl:
+                                            return _RetromDerivedVideo(fn_str, dkey, vurl)
+                                        break
+                                    if st < 0:
+                                        break
+                                    emscripten.sleep(1)
+                            _unsupported_video_names.add(fn_low)
+                            return _RetromUnsupportedVideo(fn_str)
                         if fn_low.endswith(_VIDEO_PRECHECK_EXTS):
                             if fn_low in _unsupported_video_names:
                                 return _RetromUnsupportedVideo(fn_str)
@@ -2954,6 +3052,45 @@ class _RetromUnsupportedVideo(object):
 
     def close(self):
         pass
+
+
+class _RetromDerivedVideo(object):
+    def __init__(self, filename, key, url):
+        self.name = filename
+        self.filename = filename
+        self.key = key
+        self.url = url
+
+    def close(self):
+        pass
+
+
+def _normalize_derived_video_key(raw):
+    if IS_PY3 and isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    elif not IS_PY3 and isinstance(raw, str):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = raw
+    text = text.replace("\\", "/").lstrip("/")
+    return unicodedata.normalize("NFC", _TEXT_TYPE(text)).lower()
+
+
+def _match_derived_video_key(filename, keys):
+    if not keys:
+        return None
+    norm = _normalize_derived_video_key(filename)
+    if not norm:
+        return None
+    if not norm.startswith("audio/"):
+        audio_cand = "audio/" + norm
+        if audio_cand in keys:
+            return audio_cand
+    if norm in keys:
+        return norm
+    if norm.startswith("game/") and norm[5:] in keys:
+        return norm[5:]
+    return None
 
 
 def _is_browser_unsupported_video_header(hdr):
