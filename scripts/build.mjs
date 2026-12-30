@@ -161,7 +161,7 @@ def build_deterministic_engine_zip(sdk_tbz, out_zip, is_renpy8):
             if rel == "renpy.py":
                 entries["renpy_entry.py"] = tf.extractfile(m).read()
             elif rel.startswith("renpy/"):
-                if rel.endswith((".pyx", ".pxd", ".c", ".h", ".pyi", ".pyc", ".pyo")):
+                if rel.endswith((".pyx", ".pxd", ".pxi", ".c", ".h", ".pyi", ".pyc", ".pyo")):
                     continue
                 entries[rel] = tf.extractfile(m).read()
     apply_engine_patches(entries, is_renpy8=is_renpy8)

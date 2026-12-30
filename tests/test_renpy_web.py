@@ -1346,14 +1346,77 @@ class TestDeterministicBuildAndPatches(unittest.TestCase):
                 self.assertIn("_rpy_valid_digests", script_py)
                 self.assertIn("del renpy.parser.parse_errors[_prev_pe:]", script_py)
 
-                # 5. main.py included and matches src/retrom_main.py
+                # 5. im.py (7 & 8) and video.py (8) ignore non-numeric '@' modifiers while preserving oversample
+                im_py = zf.read("renpy/display/im.py").decode("utf-8-sig")
+                ast.parse(im_py, filename="im.py")
+                self.assertNotIn("Unknown image modifier", im_py)
+                self.assertIn("oversample = float(i)", im_py)
+                if is_r8:
+                    video_py = zf.read("renpy/display/video.py").decode("utf-8-sig")
+                    ast.parse(video_py, filename="video.py")
+                    self.assertNotIn("Unknown movie modifier", video_py)
+                    self.assertIn("oversample = float(i)", video_py)
+
+                # 6. main.py included and matches src/retrom_main.py
                 with open(os.path.join(REPO_ROOT, "src", "retrom_main.py"), "rb") as f:
                     expected_main = f.read()
                 self.assertEqual(zf.read("main.py"), expected_main)
 
-                # 6. Ren'Py 8 bundles built-in CJK font _WenQuanYiMicroHei.woff2
+                # 7. Ren'Py 8 bundles built-in CJK font _WenQuanYiMicroHei.woff2
                 if is_r8:
                     self.assertIn("renpy/common/_WenQuanYiMicroHei.woff2", zf.namelist())
+
+    def test_patched_im_and_video_ignore_non_numeric_at_modifiers(self):
+        def eval_im_modifiers(src, filename):
+            # Execute the exact patched '@' parsing block extracted from im.py
+            anchor = 'if "@" in filename:'
+            start = src.index(anchor)
+            lines = src[start:].splitlines()
+            block = [lines[0]]
+            for line in lines[1:]:
+                if line.strip() == "" or line.startswith("            "):
+                    block.append(line)
+                else:
+                    break
+            code = "\n".join(line[8:] if line.startswith("        ") else line for line in block)
+            ns = {"filename": filename, "properties": {}}
+            exec(compile(code, "im_at_block.py", "exec"), ns)
+            return ns["properties"]
+
+        for rel_zip in ("renpy8/engine8.zip", "renpy7/engine7.zip"):
+            with zipfile.ZipFile(os.path.join(self.tmpdir, rel_zip), "r") as zf:
+                im_py = zf.read("renpy/display/im.py").decode("utf-8-sig")
+            # Legacy iOS icon / arbitrary '@' in filename or dir: ignored without exception
+            self.assertEqual(eval_im_modifiers(im_py, "images/AppIcon-iPad72x72@2x~ipad.png"), {})
+            self.assertEqual(eval_im_modifiers(im_py, "images/artist@studio/cg.png"), {})
+            self.assertEqual(eval_im_modifiers(im_py, "images/empty@.png"), {})
+            # Valid numeric oversampling preserved
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@2.png"), {"oversample": 2.0})
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@1.5.png"), {"oversample": 1.5})
+            # Mixed numeric + unknown token: numeric applied, unknown ignored
+            self.assertEqual(eval_im_modifiers(im_py, "images/ui/btn@2,legacy.png"), {"oversample": 2.0})
+
+        with zipfile.ZipFile(os.path.join(self.tmpdir, "renpy8/engine8.zip"), "r") as zf:
+            video_py = zf.read("renpy/display/video.py").decode("utf-8-sig")
+        anchor = 'if "@" in filename:'
+        start = video_py.index(anchor)
+        lines = video_py[start:].splitlines()
+        block = [lines[0]]
+        for line in lines[1:]:
+            if line.strip() == "" or line.startswith("            "):
+                block.append(line)
+            else:
+                break
+        vcode = "\n".join(line[8:] if line.startswith("        ") else line for line in block)
+        for fn, expected in [
+            ("movies/op@2x~ipad.webm", 1.0),
+            ("movies/artist@studio/ed.webm", 1.0),
+            ("movies/op@2.webm", 2.0),
+            ("<from 1>movies/op@1.5.webm", 1.5),
+        ]:
+            ns = {"filename": fn, "oversample": 1.0}
+            exec(compile(vcode, "video_at_block.py", "exec"), ns)
+            self.assertEqual(ns["oversample"], expected, "Unexpected oversample for %s" % fn)
 
     def test_patched_audio_js_video_behavior(self):
         harness = r"""
@@ -1630,6 +1693,270 @@ sandbox.renpyAudio.disconnectFilter = () => {};
         self.assertGreater(by_path["game/fonts/Subset.ttf"]["gb2312_missing"], 0)
         self.assertEqual(report["image_font_files"], ["game/fonts/juliamo_mask.fnt"])
         self.assertEqual(report["image_font_registrations"], ["game/script.rpy"])
+
+    def test_scan_games_detects_non_numeric_at_media(self):
+        import zlib
+
+        spec = importlib.util.spec_from_file_location(
+            "scan_games", os.path.join(REPO_ROOT, "scripts", "scan-games.py")
+        )
+        scan_games = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scan_games)
+
+        # Build a minimal valid RPA-3.0 containing both legacy '@2x~ipad' and valid '@2' images
+        key = 0x12345678
+        dummy = b"\x89PNG\r\n\x1a\n"
+        rpa_header_placeholder = b"RPA-3.0 0000000000000000 12345678\n"
+        off1 = len(rpa_header_placeholder)
+        off2 = off1 + len(dummy)
+        idx_off = off2 + len(dummy)
+        rpa_index = {
+            "images/AppIcon-iPad72x72@2x~ipad.png": [(off1 ^ key, len(dummy) ^ key, b"")],
+            "images/ui/btn@2.png": [(off2 ^ key, len(dummy) ^ key, b"")],
+        }
+        rpa_bytes = (
+            ("RPA-3.0 %016x %08x\n" % (idx_off, key)).encode("ascii")
+            + dummy
+            + dummy
+            + zlib.compress(pickle.dumps(rpa_index, protocol=2))
+        )
+
+        pkg_zip = os.path.join(self.tmpdir, "sample_at_media.zip")
+        with zipfile.ZipFile(pkg_zip, "w") as zf:
+            zf.writestr("game/images/artist@studio/cg.png", dummy)
+            zf.writestr("game/images/hud/icon@1.5.png", dummy)
+            zf.writestr("game/movies/ed@legacy.webm", b"\x1a\x45\xdf\xa3")
+            zf.writestr("game/movies/op@2.webm", b"\x1a\x45\xdf\xa3")
+            zf.writestr("game/image.rpa", rpa_bytes)
+
+        report = scan_games.scan_zip(pkg_zip)
+        self.assertEqual(
+            report["non_numeric_at_media"],
+            [
+                "game/image.rpa:images/AppIcon-iPad72x72@2x~ipad.png",
+                "game/images/artist@studio/cg.png",
+                "game/movies/ed@legacy.webm",
+            ],
+        )
+
+    def test_startup_optimization_patches_and_pxi_exclusion(self):
+        for rel_zip, is_renpy8 in [("renpy7/engine7.zip", False), ("renpy8/engine8.zip", True)]:
+            with zipfile.ZipFile(os.path.join(self.tmpdir, rel_zip), "r") as zf:
+                names = zf.namelist()
+                self.assertFalse(
+                    any(n.endswith(".pxi") for n in names),
+                    "Unexpected .pxi file bundled in %s" % rel_zip,
+                )
+                ast_src = zf.read("renpy/ast.py").decode("utf-8-sig")
+                script_src = zf.read("renpy/script.py").decode("utf-8-sig")
+                atl_src = zf.read("renpy/atl.py").decode("utf-8-sig")
+                main_src = zf.read("renpy/main.py").decode("utf-8-sig")
+
+            # Patched engine8 files must parse cleanly under Python 3; engine7 ast/atl/main/script
+            # also use __future__ Python-3-compatible syntax.
+            for fname, src in (
+                ("renpy/ast.py", ast_src),
+                ("renpy/script.py", script_src),
+                ("renpy/atl.py", atl_src),
+                ("renpy/main.py", main_src),
+            ):
+                ast.parse(src, filename="%s:%s" % (rel_zip, fname))
+
+            # 1. Lazy PyCode.bytecode property + skipped eager update_bytecode/analyze
+            self.assertIn("@property\n    def bytecode(self):", ast_src)
+            self.assertIn("@bytecode.setter\n    def bytecode(self, value):", ast_src)
+            self.assertIn("Defer PyCode/PyExpr compilation until first execution", script_src)
+            self.assertIn("Defer ATL statement analysis until first use", script_src)
+
+            # 2. Lazy ATL compilation & parameter-preserving analysis
+            self.assertIn("Defer constant ATL transform compilation until first use", atl_src)
+            self.assertIn("_retrom_analyze_params", atl_src)
+            self.assertIn("if self.atl.constant is None:", atl_src)
+            self.assertIn("if t.atl.constant is None:", atl_src)
+
+            # 3. Ephemeral MEMFS cache writes removed from main.py
+            self.assertNotIn("slast.save_cache()", main_src)
+            self.assertNotIn("pyanalysis.save_cache()", main_src)
+            if is_renpy8:
+                self.assertNotIn("compile_cache.save()", main_src)
+            else:
+                self.assertNotIn("save_bytecode()", main_src)
+
+            # 4. Execute the extracted PyCode class to verify lazy compilation, caching, and pickle compat
+            tree = ast.parse(ast_src, filename=rel_zip + ":renpy/ast.py")
+            pycode_node = next(
+                n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PyCode"
+            )
+            compile_calls = []
+
+            def fake_py_compile(src, mode, **kwargs):
+                compile_calls.append((src, mode, kwargs))
+                if not is_renpy8 and mode == "eval":
+                    # engine7 strips eval source before calling py_compile (matching py_compile_eval_bytecode)
+                    self.assertEqual(src, src.strip())
+                code_src = src.strip() if (is_renpy8 and mode == "eval") else src
+                return compile(code_src, kwargs.get("filename", "<test>"), "exec" if mode == "hide" else mode)
+
+            fake_renpy = types.SimpleNamespace(
+                game=types.SimpleNamespace(
+                    exception_info="",
+                    script=types.SimpleNamespace(record_pycode=True, all_pycode=[]),
+                ),
+                python=types.SimpleNamespace(
+                    py_compile=fake_py_compile,
+                    ast=ast,
+                ),
+                bytecode_version=1,
+            )
+
+            class FakeObject(object):
+                pass
+
+            ns = {
+                "renpy": fake_renpy,
+                "Object": FakeObject,
+                "PyExpr": type("PyExpr", (str,), {}),
+                "PY2": not is_renpy8,
+                "time": __import__("time"),
+                "hashlib": hashlib,
+                "bchr": lambda n: bytes([n]),
+                "hash32": lambda s: 12345,
+                "re": __import__("re"),
+                "Any": object,
+                "Literal": {("eval", "exec", "hide"): str},
+            }
+            # Strip class annotations for engine8 FakeObject so exec succeeds without cslots
+            mod_ast = ast.Module(body=[pycode_node], type_ignores=[])
+            if is_renpy8:
+                pycode_node.body = [
+                    stmt for stmt in pycode_node.body if not isinstance(stmt, ast.AnnAssign)
+                ]
+            exec(compile(mod_ast, rel_zip + ":PyCode", "exec"), ns)
+            PyCode = ns["PyCode"]
+
+            # Creating or unpickling PyCode must NOT trigger py_compile eagerly
+            pc_exec = PyCode("x = 1 + 2", loc=("game/test.rpy", 10), mode="exec")
+            pc_eval = PyCode("  1 + 2  ", loc=("game/test.rpy", 20), mode="eval")
+            self.assertEqual(compile_calls, [])
+
+            # Pickle state must omit compiled bytecode and stay lazy after __setstate__
+            state = pc_exec.__getstate__()
+            pc_restored = PyCode.__new__(PyCode)
+            pc_restored.__setstate__(state)
+            self.assertEqual(compile_calls, [])
+
+            # First .bytecode access compiles once and caches on _bytecode
+            bc1 = pc_restored.bytecode
+            self.assertIsNotNone(bc1)
+            self.assertEqual(len(compile_calls), 1)
+            self.assertFalse(compile_calls[0][2].get("cache", True))
+            self.assertIs(pc_restored.bytecode, bc1)
+            self.assertEqual(len(compile_calls), 1)
+
+            # Eval mode works cleanly (engine7 strips whitespace just like upstream py_compile_eval_bytecode)
+            bc_eval = pc_eval.bytecode
+            self.assertEqual(eval(bc_eval), 3)
+            self.assertEqual(len(compile_calls), 2)
+            self.assertIs(pc_eval.bytecode, bc_eval)
+            self.assertEqual(len(compile_calls), 2)
+
+            # 5. Execute extracted compile_all & ATLTransformBase to verify lazy parameter-preserving analyze
+            atl_tree = ast.parse(atl_src, filename=rel_zip + ":renpy/atl.py")
+            compile_all_node = next(
+                n for n in atl_tree.body if isinstance(n, ast.FunctionDef) and n.name == "compile_all"
+            )
+            atl_cls_node = next(
+                n for n in atl_tree.body if isinstance(n, ast.ClassDef) and n.name == "ATLTransformBase"
+            )
+
+            class FakeAtlParent(object):
+                def take_execution_state(self, t):
+                    pass
+
+            class FakeRawBlock(object):
+                def __init__(self, is_const=True):
+                    self.constant = None
+                    self.compiled_block = None
+                    self.loc = ("game/test.rpy", 1)
+                    self._is_const = is_const
+                    self.analyzed_with = []
+                    self.compile_calls = []
+
+                def analyze(self, params):
+                    self.analyzed_with.append(params)
+                    self.constant = 2 if self._is_const else 0
+                    if self.constant == 2:
+                        self.compiled_block = types.SimpleNamespace(statements=[])
+
+                def compile(self, ctx):
+                    self.compile_calls.append(ctx)
+                    return types.SimpleNamespace(statements=[])
+
+            class FakeSig(object):
+                def __init__(self, params):
+                    self.parameters = params
+
+                def apply_defaults(self, context, scope=None):
+                    pass
+
+            atl_ns = {
+                "renpy": types.SimpleNamespace(
+                    object=types.SimpleNamespace(Object=FakeAtlParent),
+                    ast=types.SimpleNamespace(EMPTY_PARAMETERS=FakeSig({})),
+                    config=types.SimpleNamespace(atl_start_on_show=False),
+                    game=types.SimpleNamespace(
+                        context=lambda: types.SimpleNamespace(init_phase=True),
+                        exception_info="",
+                    ),
+                    display=types.SimpleNamespace(
+                        predict=types.SimpleNamespace(predicting=False),
+                        motion=types.SimpleNamespace(null=object()),
+                    ),
+                ),
+                "Context": lambda d: types.SimpleNamespace(context=d),
+                "Interpolation": type("Interpolation", (object,), {}),
+                "GLOBAL_CONST": 2,
+                "compile_queue": ["stale"],
+                "deep_compare": lambda a, b: a == b,
+            }
+            exec(compile(ast.Module(body=[compile_all_node, atl_cls_node], type_ignores=[]), rel_zip + ":atl", "exec"), atl_ns)
+            ATLTransformBase = atl_ns["ATLTransformBase"]
+            atl_ns["compile_all"]()
+            self.assertEqual(atl_ns["compile_queue"], [])
+
+            # Parent transform defined with parameter `x`; bound child has empty parameters.
+            # Lazy analyze on child must receive parent's original Signature (not empty child params).
+            raw_atl = FakeRawBlock(is_const=False)
+            parent_sig = FakeSig({"x": object()})
+            child_sig = FakeSig({})
+            parent_t = ATLTransformBase(raw_atl, {}, parent_sig)
+            self.assertIsNone(raw_atl.constant)
+            self.assertEqual(atl_ns["compile_queue"], [])
+            child_t = ATLTransformBase(raw_atl, {"x": 0.5}, child_sig)
+            child_t.parent_transform = parent_t
+            self.assertIsNone(raw_atl.constant)
+            child_t.compile()
+            self.assertEqual(raw_atl.analyzed_with, [parent_sig])
+            self.assertEqual(len(raw_atl.compile_calls), 1)
+
+            # Constant ATL block analyzes lazily once on first compile and reuses compiled_block
+            const_atl = FakeRawBlock(is_const=True)
+            ct = ATLTransformBase(const_atl, {}, None)
+            self.assertIsNone(const_atl.constant)
+            blk = ct.compile()
+            self.assertEqual(len(const_atl.analyzed_with), 1)
+            self.assertIs(blk, const_atl.compiled_block)
+            self.assertEqual(const_atl.compile_calls, [])
+
+            # take_execution_state lazily analyzes unanalyzed source transform before GLOBAL_CONST check
+            take_atl = FakeRawBlock(is_const=True)
+            src_t = ATLTransformBase(take_atl, {}, None)
+            dst_t = ATLTransformBase(take_atl, {}, None)
+            dst_t.child = None
+            src_t.st = src_t.at = src_t.st_offset = src_t.at_offset = 0
+            dst_t.take_execution_state(src_t)
+            self.assertEqual(len(take_atl.analyzed_with), 1)
+            self.assertEqual(take_atl.constant, 2)
 
 
 class TestImageHeaderSizeAndStartupOptimizations(unittest.TestCase):
@@ -1932,6 +2259,71 @@ class TestImageHeaderSizeAndStartupOptimizations(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = old
+
+    def test_materialize_writes_directly_without_tmp_copy(self):
+        tmpdir = tempfile.mkdtemp(prefix="renpy-materialize-")
+        recorded = []
+        payload = b"RENPY RPC2 direct payload"
+        saved_manifest = dict(retrom_main._manifest_files)
+        saved_mat = set(retrom_main._materialized)
+        saved_em = retrom_main.emscripten
+        try:
+            rel_nonempty = os.path.join(tmpdir.lstrip("/"), "game/ch01.rpyc")
+            rel_empty = os.path.join(tmpdir.lstrip("/"), "game/empty.rpy")
+
+            class FakeEm(object):
+                def run_script_int(self, code):
+                    if "__retromFetchRange(" in code:
+                        inner = code.split("__retromFetchRange(", 1)[1].rsplit(")", 1)[0]
+                        parts = [p.strip() for p in inner.split(",")]
+                        rel = json.loads(parts[0])
+                        off = int(parts[1])
+                        length = int(parts[2])
+                        out_path = json.loads(parts[3])
+                        recorded.append((rel, off, length, out_path))
+                        with open(out_path, "wb") as f:
+                            f.write(payload)
+                        return 0
+                    return 0
+
+                def run_script_string(self, code):
+                    return ""
+
+                def sleep(self, ms):
+                    pass
+
+            retrom_main._manifest_files.clear()
+            retrom_main._materialized.clear()
+            retrom_main._manifest_files[rel_nonempty] = len(payload)
+            retrom_main._manifest_files[rel_empty] = 0
+            retrom_main.emscripten = FakeEm()
+
+            out1 = retrom_main._materialize(rel_nonempty)
+            self.assertEqual(out1, "/" + rel_nonempty)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0], (rel_nonempty, 0, len(payload), "/" + rel_nonempty))
+            self.assertNotIn("/tmp/_retrom_r_", recorded[0][3])
+            with open(out1, "rb") as f:
+                self.assertEqual(f.read(), payload)
+
+            # Repeat call hits _materialized set -> 0 extra fetches
+            self.assertEqual(retrom_main._materialize(rel_nonempty), out1)
+            self.assertEqual(len(recorded), 1)
+
+            # 0-byte file creates empty target directly without calling __retromFetchRange
+            out2 = retrom_main._materialize(rel_empty)
+            self.assertEqual(out2, "/" + rel_empty)
+            with open(out2, "rb") as f:
+                self.assertEqual(f.read(), b"")
+            self.assertEqual(len(recorded), 1)
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            retrom_main.emscripten = saved_em
+            retrom_main._manifest_files.clear()
+            retrom_main._manifest_files.update(saved_manifest)
+            retrom_main._materialized.clear()
+            retrom_main._materialized.update(saved_mat)
 
 
 if __name__ == "__main__":

@@ -161,20 +161,16 @@ _materialized = set()  # relpaths written to MEMFS
 _root_initial = []     # list of materialized root relpaths outside game/
 
 
-def _fetch_range(relpath, offset, length):
+def _fetch_range_to_file(relpath, offset, length, out_path):
     if length <= 0:
-        return b""
-    _req_counter[0] += 1
-    tmp_path = "/tmp/_retrom_r_%d.bin" % _req_counter[0]
-    try:
-        os.makedirs("/tmp")
-    except OSError:
-        pass
+        with open(out_path, "wb") as f:
+            f.write(b"")
+        return
     js = "window.__retromFetchRange(%s, %d, %d, %s)" % (
         json.dumps(relpath),
         int(offset),
         int(length),
-        json.dumps(tmp_path),
+        json.dumps(out_path),
     )
     req_id = _js_int(js)
     if req_id < 0:
@@ -192,6 +188,18 @@ def _fetch_range(relpath, offset, length):
                 raise IOError("Range fetch failed for %s: %s" % (relpath, err))
             emscripten.sleep(1)
         _note_startup_yielded()
+
+
+def _fetch_range(relpath, offset, length):
+    if length <= 0:
+        return b""
+    _req_counter[0] += 1
+    tmp_path = "/tmp/_retrom_r_%d.bin" % _req_counter[0]
+    try:
+        os.makedirs("/tmp")
+    except OSError:
+        pass
+    _fetch_range_to_file(relpath, offset, length, tmp_path)
     with open(tmp_path, "rb") as f:
         data = f.read()
     try:
@@ -257,9 +265,7 @@ def _materialize(relpath):
             os.makedirs(parent)
         except OSError:
             pass
-    data = _fetch_range(relpath, 0, size)
-    with open(full, "wb") as f:
-        f.write(data)
+    _fetch_range_to_file(relpath, 0, size, full)
     _materialized.add(relpath)
     return full
 

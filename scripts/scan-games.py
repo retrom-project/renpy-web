@@ -6,6 +6,7 @@ by renpy-web (or upstream blockers), including:
   - Custom-magic or swapped (dlen, offset) RPA-3.0 archives
   - Non-canonical config.save_directory (None, backslashes, colons, traversal)
   - Bundled videos (.webm/.mp4/.mkv/.ogv/etc.) inside game/ or .rpa archives
+  - Image/video filenames with non-numeric '@' modifiers (e.g. legacy @2x~ipad icons)
   - Loose .rpy + .rpyc pairs with legacy MD5 digest differences
   - config.keymap[...].remove(...) calls (cross-version default keymap drift)
   - threading.Timer / threading imports & renpy.invoke_in_thread calls
@@ -24,6 +25,7 @@ import zipfile
 import zlib
 
 VIDEO_EXTS = (".webm", ".mp4", ".m4v", ".ogv", ".mkv", ".mpg", ".mpeg", ".avi", ".mov", ".wmv", ".flv")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".bmp", ".svg", ".tga")
 UNSUPPORTED_CONTAINER_EXTS = (".mpg", ".mpeg", ".m2v", ".m1v", ".vob", ".avi", ".wmv", ".asf", ".flv")
 FONT_EXTS = (".ttf", ".otf", ".ttc", ".woff2")
 IMAGE_FONT_EXTS = (".fnt",)
@@ -247,6 +249,20 @@ def _is_noncanonical_save_dir(val):
     return False
 
 
+def _has_non_numeric_at_modifier(relpath):
+    """Return True if a media path contains '@' with any non-numeric modifier token (Ren'Py 7/8 im.py/video.py)."""
+    if "@" not in relpath:
+        return False
+    base = relpath.rpartition(".")[0]
+    extras = base.rpartition("@")[2].partition("/")[0].split(",")
+    for token in extras:
+        try:
+            float(token)
+        except Exception:
+            return True
+    return False
+
+
 def scan_zip(zip_path):
     report = {
         "file": os.path.basename(zip_path),
@@ -255,6 +271,7 @@ def scan_zip(zip_path):
         "custom_magic_rpa": [],
         "bundled_videos": [],
         "unsupported_container_videos": [],
+        "non_numeric_at_media": [],
         "bundled_fonts": [],
         "image_font_files": [],
         "image_font_registrations": [],
@@ -287,6 +304,9 @@ def scan_zip(zip_path):
                 report["bundled_videos"].append(n)
                 if nl.endswith(UNSUPPORTED_CONTAINER_EXTS):
                     report["unsupported_container_videos"].append(n)
+            if nl.endswith(IMAGE_EXTS) or nl.endswith(VIDEO_EXTS):
+                if _has_non_numeric_at_modifier(n[5:]):
+                    report["non_numeric_at_media"].append(n)
 
             if nl.endswith(FONT_EXTS):
                 report["bundled_fonts"].append(audit_font_bytes(n, zf.read(n)))
@@ -313,6 +333,8 @@ def scan_zip(zip_path):
                                 report["bundled_videos"].append(label)
                                 if kl.endswith(UNSUPPORTED_CONTAINER_EXTS):
                                     report["unsupported_container_videos"].append(label)
+                            if (kl.endswith(IMAGE_EXTS) or kl.endswith(VIDEO_EXTS)) and _has_non_numeric_at_modifier(k):
+                                report["non_numeric_at_media"].append("%s:%s" % (n, k))
                     except Exception:
                         pass
 
@@ -360,6 +382,8 @@ def scan_zip(zip_path):
                             report["bundled_videos"].append(label)
                             if kl.endswith(UNSUPPORTED_CONTAINER_EXTS):
                                 report["unsupported_container_videos"].append(label)
+                        if (kl.endswith(IMAGE_EXTS) or kl.endswith(VIDEO_EXTS)) and _has_non_numeric_at_modifier(k):
+                            report["non_numeric_at_media"].append("%s:%s" % (n, k))
                         if kl.endswith(IMAGE_FONT_EXTS):
                             report["image_font_files"].append("%s:%s" % (n, k))
                             continue
@@ -388,6 +412,7 @@ def scan_zip(zip_path):
 
     report["bundled_videos"] = sorted(report["bundled_videos"])
     report["unsupported_container_videos"] = sorted(report["unsupported_container_videos"])
+    report["non_numeric_at_media"] = sorted(set(report["non_numeric_at_media"]))
     report["bundled_fonts"] = sorted(report["bundled_fonts"], key=lambda x: x["path"])
     report["image_font_files"] = sorted(set(report["image_font_files"]))
     report["image_font_registrations"] = sorted(set(report["image_font_registrations"]))
@@ -450,6 +475,8 @@ def main(argv):
                 flags.append("videos=%d" % len(r["bundled_videos"]))
             if r["unsupported_container_videos"]:
                 flags.append("unsupported_videos=%d" % len(r["unsupported_container_videos"]))
+            if r["non_numeric_at_media"]:
+                flags.append("non_numeric_at_media=%d" % len(r["non_numeric_at_media"]))
             if r["bundled_fonts"]:
                 sc_full = sum(1 for x in r["bundled_fonts"] if x["sc_full"] is True)
                 sc_non = sum(1 for x in r["bundled_fonts"] if x["sc_full"] is False)
