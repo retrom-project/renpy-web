@@ -41,9 +41,56 @@ _startup_yield_last = [0.0]
 _startup_yield_busy = [False]
 _startup_yield_tool_id = [None]
 _startup_yield_calls = [0]
+_startup_yield_restores = []
 _last_browser_sleep_at = [0.0]
 _suppress_redundant_sleep0 = [False]
 _orig_em_sleep = [None]
+
+
+def _nfc_lower(s):
+    low = s.lower()
+    if not low:
+        return low
+    try:
+        low.encode("ascii")
+        return low
+    except UnicodeError:
+        if not IS_PY3 and isinstance(low, bytes):
+            low = low.decode("utf-8", "replace")
+        return unicodedata.normalize("NFC", low)
+
+
+def _install_startup_yield_hook(obj, attr, stride=1):
+    if isinstance(obj, type):
+        raw = obj.__dict__.get(attr)
+        if raw is None or not callable(raw) or getattr(raw, "_retrom_yield_hook", False):
+            return False
+        orig = raw
+    else:
+        orig = getattr(obj, attr, None)
+        if orig is None or not callable(orig) or getattr(orig, "_retrom_yield_hook", False):
+            return False
+    mask = int(stride) - 1
+    counter = [0]
+
+    def _wrapped(*args, **kwargs):
+        if _startup_yield_active[0]:
+            if mask <= 0:
+                _maybe_startup_yield()
+            else:
+                c = counter[0] + 1
+                counter[0] = c
+                if (c & mask) == 0:
+                    _maybe_startup_yield()
+        return orig(*args, **kwargs)
+
+    _wrapped._retrom_yield_hook = True
+    try:
+        setattr(obj, attr, _wrapped)
+        _startup_yield_restores.append((obj, attr, orig))
+        return True
+    except Exception:
+        return False
 
 
 def _retrom_noop_method(self, *args, **kwargs):
@@ -121,6 +168,12 @@ def _start_startup_yielder():
 
 def _stop_startup_yielder():
     _startup_yield_active[0] = False
+    while _startup_yield_restores:
+        obj, attr, orig = _startup_yield_restores.pop()
+        try:
+            setattr(obj, attr, orig)
+        except Exception:
+            pass
     tid = _startup_yield_tool_id[0]
     if tid is not None:
         _startup_yield_tool_id[0] = None
@@ -290,13 +343,15 @@ def _init_manifest():
         os.makedirs("/game")
     except OSError:
         pass
-    for entry in entries:
+    for idx, entry in enumerate(entries):
+        if (idx & 511) == 0:
+            _maybe_startup_yield()
         p = entry["path"].lstrip("/")
         if _should_skip_manifest_path(p):
             continue
         sz = int(entry["size"])
         _manifest_files[p] = sz
-        _manifest_lower[unicodedata.normalize("NFC", p.lower())] = p
+        _manifest_lower[_nfc_lower(p)] = p
         if p.lower().startswith("game/"):
             sub = p[5:]
             _game_files_list.append(sub)
@@ -602,7 +657,9 @@ def _install_loader_hooks():
             yield item
         norm = os.path.abspath(path).rstrip("/")
         if norm == "/game":
-            for sub in _game_files_list:
+            for idx, sub in enumerate(_game_files_list):
+                if (idx & 511) == 0:
+                    _maybe_startup_yield()
                 if sub not in seen:
                     seen.add(sub)
                     yield sub
@@ -697,6 +754,7 @@ def _install_loader_hooks():
                     rel = _resolve_game_rel(prefix + ext)
                     if rel is None:
                         continue
+                    _maybe_startup_yield()
                     f = _RangeFile(rel, _manifest_files[rel])
                     with f:
                         file_header = f.read(max(max_header_length, 40))
@@ -713,8 +771,10 @@ def _install_loader_hooks():
                             if handled:
                                 break
 
-            for _dir, fn in loader.listdirfiles():
-                loader.lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+            for idx, (_dir, fn) in enumerate(loader.listdirfiles()):
+                if (idx & 511) == 0:
+                    _maybe_startup_yield()
+                loader.lower_map[_nfc_lower(fn)] = fn
 
     loader.index_archives = _retrom_index_archives
 
@@ -863,28 +923,59 @@ def _install_loader_hooks():
     except Exception:
         pass
 
-    # On Python 2.7 (no sys.monitoring), yield cooperatively at coarse init & ATL boundaries
+    # On Python 2.7 (no sys.monitoring), install temporary startup cooperative yield hooks
+    # across init execution, AST stepping, image/screen preparation, ATL compile, and
+    # interface initialization. All hooks are restored in _stop_startup_yielder() on the
+    # first rendered frame so gameplay incurs zero overhead.
     if not IS_PY3:
         try:
             import renpy.ast as rpy_ast
-            orig_init_exec = getattr(rpy_ast.Init, "execute", None)
-            if orig_init_exec is not None and not getattr(orig_init_exec, "_retrom_yield_hook", False):
-                def _retrom_init_execute(self, *args, **kwargs):
-                    _maybe_startup_yield()
-                    return orig_init_exec(self, *args, **kwargs)
-                _retrom_init_execute._retrom_yield_hook = True
-                rpy_ast.Init.execute = _retrom_init_execute
+            _install_startup_yield_hook(rpy_ast.UserStatement, "execute_init", stride=128)
+        except Exception:
+            pass
+        try:
+            import renpy.execution as rpy_exec
+            _install_startup_yield_hook(rpy_exec.Context, "run", stride=1)
+        except Exception:
+            pass
+        try:
+            _install_startup_yield_hook(renpy, "plog", stride=32)
+        except Exception:
+            pass
+        try:
+            import renpy.display.image as rpy_img
+            _install_startup_yield_hook(rpy_img, "image", stride=16)
+        except Exception:
+            pass
+        try:
+            import renpy.exports as rpy_exp
+            _install_startup_yield_hook(rpy_exp, "image", stride=16)
+        except Exception:
+            pass
+        try:
+            import renpy.sl2.slast as rpy_slast
+            _install_startup_yield_hook(rpy_slast.SLScreen, "analyze_screen", stride=1)
+            _install_startup_yield_hook(rpy_slast.SLScreen, "prepare_screen", stride=1)
         except Exception:
             pass
         try:
             import renpy.atl as rpy_atl
-            orig_atl_compile = getattr(rpy_atl.RawBlock, "compile", None)
-            if orig_atl_compile is not None and not getattr(orig_atl_compile, "_retrom_yield_hook", False):
-                def _retrom_atl_compile(self, *args, **kwargs):
-                    _maybe_startup_yield()
-                    return orig_atl_compile(self, *args, **kwargs)
-                _retrom_atl_compile._retrom_yield_hook = True
-                rpy_atl.RawBlock.compile = _retrom_atl_compile
+            _install_startup_yield_hook(rpy_atl.RawBlock, "compile", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.audio.audio as rpy_audio_mod
+            _install_startup_yield_hook(rpy_audio_mod, "init", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.display.core as rpy_dcore_mod
+            _install_startup_yield_hook(rpy_dcore_mod.Interface, "set_mode", stride=1)
+        except Exception:
+            pass
+        try:
+            import renpy.text.font as rpy_font_mod
+            _install_startup_yield_hook(rpy_font_mod, "load_fonts", stride=1)
         except Exception:
             pass
 
@@ -3155,7 +3246,25 @@ def main():
     _hooks_installed = [False]
 
     def _retrom_import_all():
-        _orig_import_all()
+        if not IS_PY3 and _startup_yield_active[0]:
+            import __builtin__ as _bi
+            orig_import = _bi.__import__
+            imp_count = [0]
+
+            def _yielding_import(*args, **kwargs):
+                c = imp_count[0] + 1
+                imp_count[0] = c
+                if (c & 3) == 0:
+                    _maybe_startup_yield()
+                return orig_import(*args, **kwargs)
+
+            _bi.__import__ = _yielding_import
+            try:
+                _orig_import_all()
+            finally:
+                _bi.__import__ = orig_import
+        else:
+            _orig_import_all()
         if not _hooks_installed[0]:
             _hooks_installed[0] = True
             _install_loader_hooks()

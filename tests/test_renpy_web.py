@@ -224,6 +224,8 @@ class TestStartupCooperativeYielder(unittest.TestCase):
     def test_startup_yielder_helpers_are_picklable(self):
         for fn in (
             retrom_main._retrom_noop_method,
+            retrom_main._nfc_lower,
+            retrom_main._install_startup_yield_hook,
             retrom_main._install_emscripten_sleep_hook,
             retrom_main._maybe_startup_yield,
             retrom_main._note_startup_yielded,
@@ -233,6 +235,65 @@ class TestStartupCooperativeYielder(unittest.TestCase):
         ):
             blob = pickle.dumps(fn)
             self.assertIs(pickle.loads(blob), fn)
+
+    def test_startup_yield_hook_wraps_class_and_module_and_restores_on_stop(self):
+        sleeps = []
+        fake_clock = [0.0]
+
+        class FakeEmscripten(object):
+            def sleep(self, ms):
+                sleeps.append(ms)
+                fake_clock[0] += 0.002
+
+        class FakeContext(object):
+            def __init__(self):
+                self.ran = 0
+
+            def run(self, node):
+                self.ran += 1
+                fake_clock[0] += 0.050
+                return node
+
+        class FakeMod(object):
+            calls = 0
+
+        def fake_plog(level, msg):
+            FakeMod.calls += 1
+            fake_clock[0] += 0.030
+
+        FakeMod.plog = fake_plog
+        orig_ctx_run = FakeContext.__dict__["run"]
+        orig_em = retrom_main.emscripten
+        orig_mono = retrom_main._monotonic
+        retrom_main.emscripten = FakeEmscripten()
+        retrom_main._monotonic = lambda: fake_clock[0]
+        try:
+            retrom_main._stop_startup_yielder()
+            retrom_main._start_startup_yielder()
+            self.assertTrue(retrom_main._install_startup_yield_hook(FakeContext, "run", stride=1))
+            self.assertTrue(retrom_main._install_startup_yield_hook(FakeMod, "plog", stride=2))
+            self.assertIsNot(FakeContext.__dict__["run"], orig_ctx_run)
+            self.assertIsNot(FakeMod.plog, fake_plog)
+
+            ctx = FakeContext()
+            for i in range(4):
+                self.assertEqual(ctx.run(i), i)
+            for _ in range(6):
+                FakeMod.plog(1, "x")
+            self.assertEqual(ctx.ran, 4)
+            self.assertEqual(FakeMod.calls, 6)
+            self.assertEqual(len(sleeps), 3)
+
+            # Stopping restores every wrapped class method and module function cleanly
+            retrom_main._stop_startup_yielder()
+            self.assertIs(FakeContext.__dict__["run"], orig_ctx_run)
+            self.assertIs(FakeMod.plog, fake_plog)
+            self.assertEqual(retrom_main._nfc_lower("Game/Voice/A01.OGG"), "game/voice/a01.ogg")
+            self.assertEqual(retrom_main._nfc_lower("Game/Cafe\u0301.png"), "game/caf\u00e9.png")
+        finally:
+            retrom_main._stop_startup_yielder()
+            retrom_main.emscripten = orig_em
+            retrom_main._monotonic = orig_mono
 
     def test_web_skips_window_icon_and_stops_yielder_after_first_frame(self):
         self.assertIsNone(retrom_main._retrom_noop_method(object()))
