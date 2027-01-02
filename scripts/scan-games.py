@@ -37,6 +37,10 @@ RE_INVOKE_THREAD = re.compile(rb"invoke_in_thread")
 RE_SAVE_DIR_ASSIGN = re.compile(rb"save_directory\s*=\s*([^\r\n#]+)")
 RE_MOVIE_CALL = re.compile(rb"(?:Movie\(|movie_cutscene|movie_start)")
 RE_IMAGE_FONT_REG = re.compile(rb"register_(?:bmfont|sfont|mudgefont)\s*\(")
+RE_CTYPES_IMPORT = re.compile(
+    rb"(?:^|[\r\n;])\s*(?:import\s+ctypes\b|from\s+ctypes(?:\.\w+)?\s+import\b)"
+    rb"|\bctypes\.(?:CDLL|WinDLL|OleDLL|PyDLL|windll|cdll|oledll|pydll|CFUNCTYPE|WINFUNCTYPE)\b"
+)
 
 _SFNT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
 _GB2312_CACHE = None
@@ -283,6 +287,7 @@ def scan_zip(zip_path):
         "threading_timer_files": [],
         "invoke_in_thread_files": [],
         "movie_call_files": [],
+        "ctypes_import_files": [],
         "has_steam_appid": False,
         "has_live2d_dll": False,
     }
@@ -420,6 +425,7 @@ def scan_zip(zip_path):
     report["threading_timer_files"] = sorted(set(report["threading_timer_files"]))
     report["invoke_in_thread_files"] = sorted(set(report["invoke_in_thread_files"]))
     report["movie_call_files"] = sorted(set(report["movie_call_files"]))
+    report["ctypes_import_files"] = sorted(set(report["ctypes_import_files"]))
     return report
 
 
@@ -436,6 +442,8 @@ def _scan_script_blob(report, label, blob, is_rpyc):
         report["movie_call_files"].append(label)
     if RE_IMAGE_FONT_REG.search(blob):
         report["image_font_registrations"].append(label)
+    if RE_CTYPES_IMPORT.search(blob):
+        report["ctypes_import_files"].append(label)
     if "options.rpy" in label.lower() and report["save_directory"] is None:
         sd = _extract_save_dir_from_bytes(blob, is_rpyc)
         if sd is not None:
@@ -491,6 +499,8 @@ def main(argv):
                 flags.append("threading.Timer")
             if r["invoke_in_thread_files"]:
                 flags.append("invoke_in_thread")
+            if r["ctypes_import_files"]:
+                flags.append("ctypes=%d" % len(r["ctypes_import_files"]))
             if r["has_steam_appid"]:
                 flags.append("steam_appid")
             if r["has_live2d_dll"]:

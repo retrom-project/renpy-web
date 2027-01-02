@@ -2552,5 +2552,96 @@ class TestDerivedVideoPlayback(unittest.TestCase):
                     sys.modules[mn] = old
 
 
+class TestCtypesCompat(unittest.TestCase):
+    def test_ctypes_stub_installed_when_native_ctypes_unavailable(self):
+        class BlockCtypesFinder(object):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "ctypes" or fullname.startswith("ctypes.") or fullname == "_ctypes":
+                    raise ImportError("No module named '_ctypes'")
+                return None
+
+            def find_module(self, fullname, path=None):
+                if fullname == "ctypes" or fullname.startswith("ctypes.") or fullname == "_ctypes":
+                    raise ImportError("No module named '_ctypes'")
+                return None
+
+        saved = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules.keys())
+            if k == "ctypes" or k.startswith("ctypes.") or k == "_ctypes"
+        }
+        finder = BlockCtypesFinder()
+        sys.meta_path.insert(0, finder)
+        try:
+            retrom_main._install_web_compat()
+
+            import ctypes
+            import ctypes.util
+            import ctypes.wintypes
+
+            # Core scalar types, array factories, Structure/Union, POINTER, byref, sizeof
+            val = ctypes.c_int(42)
+            self.assertEqual(val.value, 42)
+            arr_type = ctypes.c_int * 4
+            arr = arr_type(1, 2, 3, 4)
+            self.assertEqual(len(arr), 4)
+
+            class FakeRect(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long)]
+
+            rect = FakeRect(10, 20)
+            self.assertIsNotNone(ctypes.byref(rect))
+            self.assertGreaterEqual(ctypes.sizeof(ctypes.c_void_p), 4)
+            self.assertIsNotNone(ctypes.POINTER(ctypes.c_int))
+
+            buf = ctypes.create_string_buffer(16)
+            self.assertEqual(len(buf.raw), 16)
+
+            # Submodules
+            self.assertIsNone(ctypes.util.find_library("SDL2"))
+            self.assertTrue(hasattr(ctypes.wintypes, "RECT"))
+            self.assertTrue(hasattr(ctypes.wintypes, "DWORD"))
+            self.assertTrue(hasattr(ctypes.wintypes, "HWND"))
+
+            # Native library loads and function pointers fail cleanly with OSError
+            with self.assertRaises(OSError):
+                ctypes.CDLL(None)
+            with self.assertRaises(OSError):
+                ctypes.WinDLL("user32.dll")
+            with self.assertRaises(OSError):
+                _ = ctypes.windll.user32
+            with self.assertRaises(OSError):
+                ctypes.cdll.LoadLibrary("libc.so.6")
+            fn = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int)(0x1234)
+            with self.assertRaises(OSError):
+                fn(0, 0)
+            wfn = ctypes.WINFUNCTYPE(None, ctypes.c_int)(0x5678)
+            with self.assertRaises(OSError):
+                wfn(0)
+        finally:
+            sys.meta_path.remove(finder)
+            for k in list(sys.modules.keys()):
+                if k == "ctypes" or k.startswith("ctypes.") or k == "_ctypes":
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved)
+
+    def test_scan_games_detects_ctypes_imports(self):
+        spec = importlib.util.spec_from_file_location(
+            "scan_games", os.path.join(REPO_ROOT, "scripts", "scan-games.py")
+        )
+        sg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg)
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+            zpath = tf.name
+        try:
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("game/libs/border.py", "import ctypes\nlib = ctypes.CDLL(None)\n")
+                zf.writestr("game/script.rpy", "label start:\n    'hi'\n")
+            rep = sg.scan_zip(zpath)
+            self.assertEqual(rep["ctypes_import_files"], ["game/libs/border.py"])
+        finally:
+            os.unlink(zpath)
+
+
 if __name__ == "__main__":
     unittest.main()

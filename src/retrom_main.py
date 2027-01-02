@@ -438,6 +438,332 @@ def _install_web_compat():
             stub.__getattr__ = _missing
         sys.modules["ssl"] = stub
 
+    # ctypes stand-in (Emscripten Python 3.12 lacks _ctypes; desktop games often
+    # import ctypes at module level and gracefully degrade when native DLLs fail)
+    try:
+        import ctypes
+    except ImportError:
+        class _CtypesArgumentError(Exception):
+            pass
+
+        def _ctypes_unavailable(*args, **kwargs):
+            raise OSError("ctypes native libraries are not available in the browser")
+
+        _array_cache = {}
+        _ptr_cache = {}
+
+        def _make_array_type(elem_cls, count):
+            n = int(count)
+            key = (elem_cls, n)
+            cached = _array_cache.get(key)
+            if cached is not None:
+                return cached
+            elem_size = getattr(elem_cls, "_size_", 4)
+
+            def _arr_init(self, *args):
+                vals = list(args[:n])
+                if len(vals) < n:
+                    vals.extend([0] * (n - len(vals)))
+                self._items = vals
+
+            arr_cls = _CtypesMeta(
+                "%s_Array_%d" % (getattr(elem_cls, "__name__", "c_type"), n),
+                (_CtypesData,),
+                {
+                    "_type_": elem_cls,
+                    "_length_": n,
+                    "_size_": elem_size * max(0, n),
+                    "__init__": _arr_init,
+                    "__len__": lambda self: n,
+                    "__getitem__": lambda self, idx: self._items[idx],
+                    "__setitem__": lambda self, idx, val: self._items.__setitem__(idx, val),
+                    "__iter__": lambda self: iter(self._items),
+                    "raw": property(lambda self: b"\x00" * (elem_size * max(0, n))),
+                },
+            )
+            _array_cache[key] = arr_cls
+            return arr_cls
+
+        class _CtypesMeta(type):
+            def __mul__(cls, count):
+                return _make_array_type(cls, count)
+
+            def __rmul__(cls, count):
+                return _make_array_type(cls, count)
+
+        def _cdata_init(self, value=None):
+            if value is None:
+                value = getattr(self, "_default_", None)
+            self.value = value
+
+        _CtypesData = _CtypesMeta("_CtypesData", (object,), {
+            "_size_": 4,
+            "_default_": 0,
+            "__init__": _cdata_init,
+        })
+
+        def _struct_init(self, *args, **kwargs):
+            fields = getattr(self, "_fields_", ())
+            for idx, field in enumerate(fields):
+                fname = field[0]
+                if idx < len(args):
+                    setattr(self, fname, args[idx])
+                elif fname in kwargs:
+                    setattr(self, fname, kwargs[fname])
+                elif not hasattr(self, fname):
+                    setattr(self, fname, 0)
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+        _CtypesStructure = _CtypesMeta("Structure", (_CtypesData,), {
+            "_fields_": (),
+            "__init__": _struct_init,
+        })
+        _CtypesUnion = _CtypesMeta("Union", (_CtypesStructure,), {})
+        _CtypesBigEndianStructure = _CtypesMeta("BigEndianStructure", (_CtypesStructure,), {})
+        _CtypesLittleEndianStructure = _CtypesMeta("LittleEndianStructure", (_CtypesStructure,), {})
+        _CtypesArray = _CtypesMeta("Array", (_CtypesData,), {})
+
+        def _make_c_type(name, size, default=0):
+            return _CtypesMeta(name, (_CtypesData,), {"_size_": size, "_default_": default})
+
+        def _pointer_type(cls):
+            cached = _ptr_cache.get(cls)
+            if cached is None:
+                cached = _CtypesMeta(
+                    "LP_%s" % getattr(cls, "__name__", "c_type"),
+                    (_CtypesData,),
+                    {"_type_": cls, "_size_": 4, "_default_": None, "contents": None},
+                )
+                _ptr_cache[cls] = cached
+            return cached
+
+        class _CtypesByRef(object):
+            def __init__(self, obj, offset=0):
+                self._obj = obj
+                self._offset = offset
+                self.contents = obj
+
+        class _CtypesBuffer(object):
+            def __init__(self, data, is_unicode=False):
+                self._is_unicode = is_unicode
+                self._data = data
+
+            @property
+            def raw(self):
+                return self._data
+
+            @raw.setter
+            def raw(self, val):
+                self._data = val
+
+            @property
+            def value(self):
+                if self._is_unicode:
+                    return self._data.split("\x00", 1)[0]
+                return self._data.split(b"\x00", 1)[0]
+
+            @value.setter
+            def value(self, val):
+                self._data = val
+
+            def __len__(self):
+                return len(self._data)
+
+        def _create_string_buffer(init, size=None):
+            if isinstance(init, int):
+                return _CtypesBuffer(b"\x00" * max(0, init), False)
+            raw = init if isinstance(init, bytes) else str(init).encode("utf-8", "replace")
+            if size is None:
+                raw = raw + b"\x00"
+            else:
+                raw = (raw + b"\x00" * max(0, size - len(raw)))[:size]
+            return _CtypesBuffer(raw, False)
+
+        def _create_unicode_buffer(init, size=None):
+            if isinstance(init, int):
+                return _CtypesBuffer("\x00" * max(0, init), True)
+            text = init.decode("utf-8", "replace") if isinstance(init, bytes) else init
+            if size is None:
+                text = text + "\x00"
+            else:
+                text = (text + "\x00" * max(0, size - len(text)))[:size]
+            return _CtypesBuffer(text, True)
+
+        def _make_functype(restype, *argtypes, **kwargs):
+            def _fp_init(self, *args, **kw):
+                self._target = args[0] if args else None
+
+            def _fp_call(self, *args, **kw):
+                if callable(self._target):
+                    return self._target(*args, **kw)
+                raise OSError("ctypes native function calls are not available in the browser")
+
+            return _CtypesMeta("CFunctionType", (_CtypesData,), {
+                "_restype_": restype,
+                "_argtypes_": argtypes,
+                "_size_": 4,
+                "__init__": _fp_init,
+                "__call__": _fp_call,
+            })
+
+        class _UnavailableDLL(object):
+            def __init__(self, *args, **kwargs):
+                raise OSError("ctypes native libraries are not available in the browser")
+
+        class _UnavailableLibraryLoader(object):
+            def __init__(self, dlltype=_UnavailableDLL):
+                self._dlltype = dlltype
+
+            def LoadLibrary(self, name):
+                raise OSError("ctypes native libraries are not available in the browser")
+
+            def __getattr__(self, name):
+                if name.startswith("__") and name.endswith("__"):
+                    raise AttributeError(name)
+                raise OSError("ctypes native libraries are not available in the browser")
+
+            def __getitem__(self, name):
+                raise OSError("ctypes native libraries are not available in the browser")
+
+        ctypes_stub = types.ModuleType("ctypes")
+        ctypes_stub.__path__ = []
+        ctypes_stub.ArgumentError = _CtypesArgumentError
+        ctypes_stub.Structure = _CtypesStructure
+        ctypes_stub.Union = _CtypesUnion
+        ctypes_stub.BigEndianStructure = _CtypesBigEndianStructure
+        ctypes_stub.LittleEndianStructure = _CtypesLittleEndianStructure
+        ctypes_stub.Array = _CtypesArray
+        ctypes_stub.POINTER = _pointer_type
+        ctypes_stub.pointer = lambda obj: _CtypesByRef(obj)
+        ctypes_stub.byref = lambda obj, offset=0: _CtypesByRef(obj, offset)
+        ctypes_stub.cast = lambda obj, typ: typ(obj) if callable(typ) else obj
+        ctypes_stub.sizeof = lambda obj: getattr(obj, "_size_", getattr(type(obj), "_size_", 4))
+        ctypes_stub.alignment = lambda obj: 4
+        ctypes_stub.addressof = lambda obj: id(obj)
+        ctypes_stub.create_string_buffer = _create_string_buffer
+        ctypes_stub.create_unicode_buffer = _create_unicode_buffer
+        ctypes_stub.CFUNCTYPE = _make_functype
+        ctypes_stub.WINFUNCTYPE = _make_functype
+        ctypes_stub.PYFUNCTYPE = _make_functype
+        ctypes_stub.CDLL = _UnavailableDLL
+        ctypes_stub.WinDLL = _UnavailableDLL
+        ctypes_stub.OleDLL = _UnavailableDLL
+        ctypes_stub.PyDLL = _UnavailableDLL
+        ctypes_stub.LibraryLoader = _UnavailableLibraryLoader
+        ctypes_stub.cdll = _UnavailableLibraryLoader(_UnavailableDLL)
+        ctypes_stub.windll = _UnavailableLibraryLoader(_UnavailableDLL)
+        ctypes_stub.oledll = _UnavailableLibraryLoader(_UnavailableDLL)
+        ctypes_stub.pydll = _UnavailableLibraryLoader(_UnavailableDLL)
+        ctypes_stub.pythonapi = _UnavailableLibraryLoader(_UnavailableDLL)
+        ctypes_stub.DEFAULT_MODE = 0
+        ctypes_stub.RTLD_LOCAL = 0
+        ctypes_stub.RTLD_GLOBAL = 0
+        ctypes_stub.get_errno = lambda: 0
+        ctypes_stub.set_errno = lambda value: 0
+        ctypes_stub.get_last_error = lambda: 0
+        ctypes_stub.set_last_error = lambda value: 0
+        ctypes_stub.FormatError = lambda code=0: ""
+        ctypes_stub.WinError = lambda code=0, descr=None: OSError(code, descr or "ctypes unavailable")
+        ctypes_stub.memmove = _ctypes_unavailable
+        ctypes_stub.memset = _ctypes_unavailable
+        ctypes_stub.string_at = _ctypes_unavailable
+        ctypes_stub.wstring_at = _ctypes_unavailable
+
+        for _cname, _csize, _cdef in (
+            ("c_bool", 1, False),
+            ("c_char", 1, b"\x00"),
+            ("c_wchar", 4, "\x00"),
+            ("c_byte", 1, 0),
+            ("c_ubyte", 1, 0),
+            ("c_short", 2, 0),
+            ("c_ushort", 2, 0),
+            ("c_int", 4, 0),
+            ("c_uint", 4, 0),
+            ("c_long", 4, 0),
+            ("c_ulong", 4, 0),
+            ("c_longlong", 8, 0),
+            ("c_ulonglong", 8, 0),
+            ("c_size_t", 4, 0),
+            ("c_ssize_t", 4, 0),
+            ("c_float", 4, 0.0),
+            ("c_double", 8, 0.0),
+            ("c_longdouble", 8, 0.0),
+            ("c_char_p", 4, None),
+            ("c_wchar_p", 4, None),
+            ("c_void_p", 4, None),
+            ("c_int8", 1, 0),
+            ("c_uint8", 1, 0),
+            ("c_int16", 2, 0),
+            ("c_uint16", 2, 0),
+            ("c_int32", 4, 0),
+            ("c_uint32", 4, 0),
+            ("c_int64", 8, 0),
+            ("c_uint64", 8, 0),
+            ("py_object", 4, None),
+        ):
+            setattr(ctypes_stub, _cname, _make_c_type(_cname, _csize, _cdef))
+
+        ctypes_util_stub = types.ModuleType("ctypes.util")
+        ctypes_util_stub.find_library = lambda name: None
+        ctypes_util_stub.test = lambda: None
+        ctypes_stub.util = ctypes_util_stub
+
+        ctypes_win_stub = types.ModuleType("ctypes.wintypes")
+        ctypes_win_stub.MAX_PATH = 260
+        for _wname, _target in (
+            ("BOOL", ctypes_stub.c_long),
+            ("BOOLEAN", ctypes_stub.c_byte),
+            ("BYTE", ctypes_stub.c_ubyte),
+            ("WORD", ctypes_stub.c_ushort),
+            ("DWORD", ctypes_stub.c_ulong),
+            ("UINT", ctypes_stub.c_uint),
+            ("INT", ctypes_stub.c_int),
+            ("LONG", ctypes_stub.c_long),
+            ("ULONG", ctypes_stub.c_ulong),
+            ("SHORT", ctypes_stub.c_short),
+            ("USHORT", ctypes_stub.c_ushort),
+            ("LARGE_INTEGER", ctypes_stub.c_longlong),
+            ("ULARGE_INTEGER", ctypes_stub.c_ulonglong),
+            ("HANDLE", ctypes_stub.c_void_p),
+            ("HWND", ctypes_stub.c_void_p),
+            ("HDC", ctypes_stub.c_void_p),
+            ("HMODULE", ctypes_stub.c_void_p),
+            ("HINSTANCE", ctypes_stub.c_void_p),
+            ("HICON", ctypes_stub.c_void_p),
+            ("HBITMAP", ctypes_stub.c_void_p),
+            ("HBRUSH", ctypes_stub.c_void_p),
+            ("HCURSOR", ctypes_stub.c_void_p),
+            ("HKEY", ctypes_stub.c_void_p),
+            ("HMENU", ctypes_stub.c_void_p),
+            ("LPCSTR", ctypes_stub.c_char_p),
+            ("LPSTR", ctypes_stub.c_char_p),
+            ("LPCWSTR", ctypes_stub.c_wchar_p),
+            ("LPWSTR", ctypes_stub.c_wchar_p),
+            ("LPVOID", ctypes_stub.c_void_p),
+            ("LPCVOID", ctypes_stub.c_void_p),
+            ("WPARAM", ctypes_stub.c_size_t),
+            ("LPARAM", ctypes_stub.c_ssize_t),
+            ("LRESULT", ctypes_stub.c_ssize_t),
+            ("ATOM", ctypes_stub.c_ushort),
+            ("COLORREF", ctypes_stub.c_ulong),
+        ):
+            setattr(ctypes_win_stub, _wname, _target)
+        for _sname, _sfields in (
+            ("RECT", (("left", ctypes_stub.c_long), ("top", ctypes_stub.c_long), ("right", ctypes_stub.c_long), ("bottom", ctypes_stub.c_long))),
+            ("POINT", (("x", ctypes_stub.c_long), ("y", ctypes_stub.c_long))),
+            ("SIZE", (("cx", ctypes_stub.c_long), ("cy", ctypes_stub.c_long))),
+            ("SMALL_RECT", (("Left", ctypes_stub.c_short), ("Top", ctypes_stub.c_short), ("Right", ctypes_stub.c_short), ("Bottom", ctypes_stub.c_short))),
+            ("FILETIME", (("dwLowDateTime", ctypes_stub.c_ulong), ("dwHighDateTime", ctypes_stub.c_ulong))),
+            ("MSG", (("hWnd", ctypes_stub.c_void_p), ("message", ctypes_stub.c_uint), ("wParam", ctypes_stub.c_size_t), ("lParam", ctypes_stub.c_ssize_t), ("time", ctypes_stub.c_ulong), ("pt", ctypes_stub.c_void_p))),
+        ):
+            setattr(ctypes_win_stub, _sname, _CtypesMeta(_sname, (_CtypesStructure,), {"_fields_": _sfields}))
+        ctypes_stub.wintypes = ctypes_win_stub
+
+        sys.modules["ctypes"] = ctypes_stub
+        sys.modules["ctypes.util"] = ctypes_util_stub
+        sys.modules["ctypes.wintypes"] = ctypes_win_stub
+
     # urllib3 emscripten stand-in (avoids Pyodide js dependency)
     em_mod = types.ModuleType("urllib3.contrib.emscripten")
     em_mod.inject_into_urllib3 = lambda: None
